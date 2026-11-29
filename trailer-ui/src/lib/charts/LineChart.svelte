@@ -431,15 +431,19 @@
         children.push({
           type: 'point',
           data: restartRowsFlat,
-          encode: { x: xField, y: yField, size: () => 9 },
-          style: { fill: 'transparent', stroke: '#f472b6', lineWidth: 3, cursor: 'pointer' },
+          encode: { x: xField, y: yField, size: () => 6 },
+          // ⚠️ size 通道必须显式 identity scale:否则数值被比例尺映射吞掉
+          //(渲染恒为默认 r≈4.5,改 encode.size 无效;lineWidth 等 style 键不受影响)
+          scale: { size: { type: 'identity' } },
+          style: { fill: 'transparent', stroke: '#f472b6', lineWidth: 2.5, cursor: 'pointer' },
           tooltip: { items: [{ field: 'restartLabel', name: 'Restart' }] },
           animate: false,
         });
         children.push({
           type: 'point',
           data: restartRowsFlat,
-          encode: { x: xField, y: yField, size: () => 4.5 },
+          encode: { x: xField, y: yField, size: () => 3 },
+          scale: { size: { type: 'identity' } },
           style: { fill: '#f472b6', stroke: '#f472b6', lineWidth: 1 },
           tooltip: false,
           animate: false,
