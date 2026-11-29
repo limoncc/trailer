@@ -412,9 +412,10 @@
           },
           animate: false,
         });
-        // 重启点标记:粉色空心圆 + 内实心小圆(同心 ◎),悬浮显示断点续训信息。
-        // ⚠️ encode.shape 的常量必须用函数(() => 'hollow'):字符串会被 G2 当作
-        // 数据字段名解析(字段不存在 → 回落默认实心 shape),此前"空心"失效的根因。
+        // 重启点标记:粉色空心大圆 + 内实心小圆(同心 ◎),悬浮显示断点续训信息。
+        // ⚠️ 半径必须走 encode.size 通道(函数式常量):style.r 不参与几何计算
+        // (G2 用主题默认 r=3 建路径,此前"空心圈"被内点填成实心圆的根因);
+        // encode.shape 字符串也会被当作字段名解析,均不可用(已实证)。
         // 标签取原始 step(配对 rawStale,墙钟视图下行内 step 已是 ms 时间戳),
         // 文案短句(过长会把悬浮框 name 列挤成逐字母换行);内点 tooltip:false
         // 避免悬浮重复项。
@@ -430,16 +431,16 @@
         children.push({
           type: 'point',
           data: restartRowsFlat,
-          encode: { x: xField, y: yField, shape: () => 'hollow' },
-          style: { fill: 'transparent', stroke: '#f472b6', lineWidth: 2, r: 7, cursor: 'pointer' },
+          encode: { x: xField, y: yField, size: () => 7 },
+          style: { fill: 'transparent', stroke: '#f472b6', lineWidth: 2, cursor: 'pointer' },
           tooltip: { items: [{ field: 'restartLabel', name: 'Restart' }] },
           animate: false,
         });
         children.push({
           type: 'point',
           data: restartRowsFlat,
-          encode: { x: xField, y: yField },
-          style: { fill: '#f472b6', stroke: null, lineWidth: 0, r: 2 },
+          encode: { x: xField, y: yField, size: () => 2.2 },
+          style: { fill: '#f472b6', stroke: '#f472b6', lineWidth: 1 },
           tooltip: false,
           animate: false,
         });
