@@ -395,6 +395,28 @@
           },
           animate: false,
         });
+        // 重启点标记:琥珀空心圆 + 内实心小圆(同心 ◎),悬浮显示断点续训信息。
+        // 内点 tooltip:false,避免共享悬浮在该 step 出现重复项。
+        const restartRowsFlat = staleSegments.map((s) => ({
+          ...s.rows[0],
+          restartLabel: `断点续训 · step ${toNum(s.rows[0].step)} 起为未被重跑的旧数据`,
+        }));
+        children.push({
+          type: 'point',
+          data: restartRowsFlat,
+          encode: { x: xField, y: yField },
+          style: { fill: 'transparent', stroke: '#f59e0b', lineWidth: 2, r: 6, cursor: 'pointer' },
+          tooltip: { items: [{ field: 'restartLabel', name: '断点续训' }] },
+          animate: false,
+        });
+        children.push({
+          type: 'point',
+          data: restartRowsFlat,
+          encode: { x: xField, y: yField },
+          style: { fill: '#f59e0b', stroke: null, lineWidth: 0, r: 2.5 },
+          tooltip: false,
+          animate: false,
+        });
       }
       if (markers.length > 0) {
         // Markers may be in sec/ms — convert to Date objects to match time axis.

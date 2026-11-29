@@ -771,3 +771,44 @@ describe('LineChart time-view chronological order', () => {
     h.unmount();
   });
 });
+
+describe('LineChart restart point markers', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+  });
+
+  it('marks restart boundary with hollow ring + inner dot + restart tooltip info', async () => {
+    const h = await mountLine({ data: [
+      { step: 0, value: 2, wall_time: 1000 },
+      { step: 1, value: 1.5, wall_time: 1001 },
+      { step: 2, value: 1.4, wall_time: 2000 },
+      { step: 3, value: 1.2, wall_time: 1002 }, // 残留旧点 → 倒退
+    ] });
+    const opts = h.opts;
+    const pointMarks = (opts.children as any[]).filter((c) => c.type === 'point');
+    expect(pointMarks.length).toBe(2);
+    // 外圈:空心圆(琥珀描边、透明填充)
+    const ring = pointMarks[0];
+    expect(ring.style.fill).toBe('transparent');
+    expect(ring.style.stroke).toBe('#f59e0b');
+    expect(ring.data[0].step).toBe(3);
+    // 悬浮断点续训信息(datum 字段,经 field tooltip 显示)
+    expect(ring.data[0].restartLabel).toContain('断点续训');
+    expect(ring.tooltip.items[0].field).toBe('restartLabel');
+    // 内点:实心小圆,半径小于外圈,禁用自身 tooltip(避免悬浮重复项)
+    const dot = pointMarks[1];
+    expect(dot.style.r).toBeLessThan(ring.style.r);
+    expect(dot.tooltip).toBe(false);
+    h.unmount();
+  });
+
+  it('no restart marks without regression', async () => {
+    const h = await mountLine({ data: [
+      { step: 0, value: 2, wall_time: 1000 },
+      { step: 1, value: 1.5, wall_time: 2000 },
+    ] });
+    expect(h.opts.type).toBe('line');
+    h.unmount();
+  });
+});
