@@ -788,15 +788,16 @@ describe('LineChart restart point markers', () => {
     const opts = h.opts;
     const pointMarks = (opts.children as any[]).filter((c) => c.type === 'point');
     expect(pointMarks.length).toBe(2);
-    // 外圈:空心圆(琥珀描边、hollow shape)
+    // 外圈:空心圆(粉色描边;shape 常量必须函数式——字符串会被当字段名解析)
     const ring = pointMarks[0];
-    expect(ring.encode.shape).toBe('hollow');
-    expect(ring.style.stroke).toBe('#f59e0b');
+    expect(typeof ring.encode.shape).toBe('function');
+    expect((ring.encode.shape as () => string)()).toBe('hollow');
+    expect(ring.style.stroke).toBe('#f472b6');
     expect(ring.data[0].step).toBe(3);
-    // 悬浮断点续训信息(英文,datum 字段经 field tooltip 显示)
-    expect(ring.data[0].restartLabel).toContain('Restart (resume)');
-    expect(ring.data[0].restartLabel).toContain('step 3');
+    // 悬浮断点续训信息(英文短句,过长会把悬浮框 name 列挤成逐字母换行)
+    expect(ring.data[0].restartLabel).toBe('stale data from step 3');
     expect(ring.tooltip.items[0].field).toBe('restartLabel');
+    expect(ring.tooltip.items[0].name).toBe('Restart');
     // 内点:实心小圆,半径小于外圈,禁用自身 tooltip(避免悬浮重复项)
     const dot = pointMarks[1];
     expect(dot.style.r).toBeLessThan(ring.style.r);
@@ -850,7 +851,9 @@ describe('LineChart restart markers — wall view & english label', () => {
   it('ring renders as hollow shape', async () => {
     const h = await mountLine({ data: wallRestartData });
     const ring = (h.opts.children as any[]).find((c) => c.type === 'point');
-    expect(ring.encode.shape).toBe('hollow');
+    // shape 常量必须函数式(字符串会被 G2 当数据字段名 → 回落实心)
+    expect(typeof ring.encode.shape).toBe('function');
+    expect((ring.encode.shape as () => string)()).toBe('hollow');
     expect(ring.style.lineWidth).toBeGreaterThanOrEqual(1.5);
     h.unmount();
   });

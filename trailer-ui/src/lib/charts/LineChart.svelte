@@ -412,25 +412,26 @@
           },
           animate: false,
         });
-        // 重启点标记:琥珀空心圆(shape=hollow)+ 内实心小圆(同心 ◎),悬浮显示
-        // 断点续训信息(英文,界面文案惯例)。标签用原始 step(配对 rawStale,
-        // 墙钟视图下行内 step 已是 ms 时间戳);内点 tooltip:false 避免悬浮重复项。
+        // 重启点标记:粉色空心圆 + 内实心小圆(同心 ◎),悬浮显示断点续训信息。
+        // ⚠️ encode.shape 的常量必须用函数(() => 'hollow'):字符串会被 G2 当作
+        // 数据字段名解析(字段不存在 → 回落默认实心 shape),此前"空心"失效的根因。
+        // 标签取原始 step(配对 rawStale,墙钟视图下行内 step 已是 ms 时间戳),
+        // 文案短句(过长会把悬浮框 name 列挤成逐字母换行);内点 tooltip:false
+        // 避免悬浮重复项。
         const restartRowsFlat = staleSegments.map((s, i) => {
           const rawFirst = rawStale[i]?.rows[0];
           const stepLabel = rawFirst ? toNum(rawFirst.step) : null;
           return {
             ...s.rows[0],
             restartLabel:
-              stepLabel != null
-                ? `Restart (resume) — stale data from step ${stepLabel}`
-                : 'Restart (resume)',
+              stepLabel != null ? `stale data from step ${stepLabel}` : 'stale data',
           };
         });
         children.push({
           type: 'point',
           data: restartRowsFlat,
-          encode: { x: xField, y: yField, shape: 'hollow' },
-          style: { fill: 'transparent', stroke: '#f59e0b', lineWidth: 2, r: 7, cursor: 'pointer' },
+          encode: { x: xField, y: yField, shape: () => 'hollow' },
+          style: { fill: 'transparent', stroke: '#f472b6', lineWidth: 2, r: 7, cursor: 'pointer' },
           tooltip: { items: [{ field: 'restartLabel', name: 'Restart' }] },
           animate: false,
         });
@@ -438,7 +439,7 @@
           type: 'point',
           data: restartRowsFlat,
           encode: { x: xField, y: yField },
-          style: { fill: '#f59e0b', stroke: null, lineWidth: 0, r: 2 },
+          style: { fill: '#f472b6', stroke: null, lineWidth: 0, r: 2 },
           tooltip: false,
           animate: false,
         });
