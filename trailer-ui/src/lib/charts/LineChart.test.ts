@@ -792,7 +792,7 @@ describe('LineChart restart point markers', () => {
     const ring = pointMarks[0];
     expect(typeof ring.encode.size).toBe('function');
     expect((ring.encode.size as () => number)()).toBe(6);
-    expect(ring.style.stroke).toBe('#f472b6');
+    expect(ring.style.stroke).toBe('#f43f5e');
     expect(ring.data[0].step).toBe(3);
     // 悬浮断点续训信息(英文短句,过长会把悬浮框 name 列挤成逐字母换行)
     expect(ring.data[0].restartLabel).toBe('stale data from step 3');

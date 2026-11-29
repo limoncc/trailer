@@ -42,6 +42,8 @@
     smoothWindow?: number;
     /// Points to highlight on the chart (e.g. latest data point marker)
     markers?: Array<{ step: number; value: number; color?: string }>;
+    /// 断点续训重启点(meta/restart 指标的 step 列表)——渲染 ◎ 同心圆标记
+    restartSteps?: number[];
     /// 持久化标识：传入后 Select/Exclude 状态写入 localStorage 并在挂载时恢复
     /// （键 trailer-line-filter-<key>，按图表实例区分；缺省不持久化）
     storageKey?: string;
@@ -73,6 +75,7 @@
     yFormat,
     smoothWindow = 0,
     markers = [],
+    restartSteps = [],
     storageKey,
     initialFilter = null,
     onFilterChange,
@@ -373,7 +376,28 @@
       return new Date(ms);
     });
 
-    if (staleSegments.length > 0 || markers.length > 0) {
+        const restartRowsFlat: Array<Record<string, unknown>> = staleSegments.map((s, i) => {
+          const rawFirst = rawStale[i]?.rows[0];
+          const stepLabel = rawFirst ? toNum(rawFirst.step) : null;
+          return {
+            ...s.rows[0],
+            restartLabel:
+              stepLabel != null ? `stale data from step ${stepLabel}` : 'stale data',
+          };
+        });
+        const markSteps = new Map<number, string>();
+        for (const r of restartRowsFlat) markSteps.set(toNum(r.step), 'stale');
+        // meta/restart 续写点(SDK 每次续写自动记录,权威重启来源):
+        // 覆盖"干净恢复无倒退"等倒退指纹照不到的场景;与倒退指纹按 step 去重。
+        const resumePointRows: Array<Record<string, unknown>> = [];
+        for (const st of restartSteps ?? []) {
+          if (markSteps.has(st)) continue;
+          const row = plotData.find((r) => toNum(r.step) === st);
+          if (!row) continue;
+          resumePointRows.push({ ...row, restartLabel: `Restart (resume) — step ${st}` });
+          markSteps.set(st, 'resume');
+        }
+    if (staleSegments.length > 0 || resumePointRows.length > 0 || markers.length > 0) {
       const lineSpec: Record<string, unknown> = { ...options, data: mainData };
       delete lineSpec.animate;
       options.type = 'view';
@@ -419,15 +443,6 @@
         // 标签取原始 step(配对 rawStale,墙钟视图下行内 step 已是 ms 时间戳),
         // 文案短句(过长会把悬浮框 name 列挤成逐字母换行);内点 tooltip:false
         // 避免悬浮重复项。
-        const restartRowsFlat = staleSegments.map((s, i) => {
-          const rawFirst = rawStale[i]?.rows[0];
-          const stepLabel = rawFirst ? toNum(rawFirst.step) : null;
-          return {
-            ...s.rows[0],
-            restartLabel:
-              stepLabel != null ? `stale data from step ${stepLabel}` : 'stale data',
-          };
-        });
         children.push({
           type: 'point',
           data: restartRowsFlat,

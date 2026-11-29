@@ -20,6 +20,7 @@ import { chartPalette } from './chartTheme.svelte';
     running?: boolean;
     compact?: boolean;             // hide controls when true
     deviceName?: string;           // 系统指标的设备型号(来自 run env.hardware)
+    restartSteps?: number[];       // 断点续训重启点(meta/restart 指标的 step 列表)
     onRemove?: () => void;
     onMoveUp?: () => void;
     onMoveDown?: () => void;
@@ -34,6 +35,7 @@ import { chartPalette } from './chartTheme.svelte';
     running = false,
     compact = false,
     deviceName = '',
+    restartSteps = [],
     onRemove,
     onMoveUp,
     onMoveDown,
@@ -167,6 +169,7 @@ import { chartPalette } from './chartTheme.svelte';
       xField="step"
       yField="value"
       xIsTime={xField === 'wall_time'}
+      restartSteps={restartSteps}
       seriesField={seriesField || (smooth >= 1 ? 'series' : undefined)}
       colors={colors || (chartPalette()
         ? [chartPalette()![0] + '26', chartPalette()![0]]

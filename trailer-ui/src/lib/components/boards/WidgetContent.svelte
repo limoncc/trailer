@@ -294,6 +294,14 @@
     return out;
   });
 
+  // 断点续训重启点:meta/restart 指标的 step 列表 → LineChart ◎ 标记(权威重启来源)。
+  // 多 run overlay(带 seriesField)暂不标注:各 run 的 meta/restart 不同,需按 series 区分。
+  const restartStepsForLine = $derived.by(() => {
+    if (widget.type !== 'line') return [];
+    const s = metrics.find((m) => m.key === 'restart' && m.context === 'meta');
+    return s ? s.points.map((p) => p.step) : [];
+  });
+
   let lineData = $derived.by(() => {
     if (widget.type !== 'line') return [];
     // wall_time 必须透传(LineChart 重启标记检测的输入,见 charts/restarts.ts)
@@ -712,6 +720,7 @@
       height={heightPx}
       seriesField="series"
       colors={lineColors}
+      restartSteps={restartStepsForLine}
       xIsTime={widget.xKind === 'wall_time'}
       logX={widget.xLog === true}
       logY={widget.yLog === true}
