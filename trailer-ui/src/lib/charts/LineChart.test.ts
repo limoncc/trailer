@@ -791,7 +791,7 @@ describe('LineChart restart point markers', () => {
     // 外圈:空心圆(粉色描边;半径走 encode.size 通道——style.r 不参与几何计算)
     const ring = pointMarks[0];
     expect(typeof ring.encode.size).toBe('function');
-    expect((ring.encode.size as () => number)()).toBe(5);
+    expect((ring.encode.size as () => number)()).toBe(7);
     expect(ring.style.stroke).toBe('#f472b6');
     expect(ring.data[0].step).toBe(3);
     // 悬浮断点续训信息(英文短句,过长会把悬浮框 name 列挤成逐字母换行)
@@ -853,7 +853,7 @@ describe('LineChart restart markers — wall view & english label', () => {
     const ring = (h.opts.children as any[]).find((c) => c.type === 'point');
     // 半径走 encode.size 通道(style.r 不参与几何计算,主题默认 r=3 会让圈变实心)
     expect(typeof ring.encode.size).toBe('function');
-    expect((ring.encode.size as () => number)()).toBe(5);
+    expect((ring.encode.size as () => number)()).toBe(7);
     expect(ring.style.lineWidth).toBeGreaterThanOrEqual(1.5);
     h.unmount();
   });

@@ -431,15 +431,15 @@
         children.push({
           type: 'point',
           data: restartRowsFlat,
-          encode: { x: xField, y: yField, size: () => 5 },
-          style: { fill: 'transparent', stroke: '#f472b6', lineWidth: 2, cursor: 'pointer' },
+          encode: { x: xField, y: yField, size: () => 7 },
+          style: { fill: 'transparent', stroke: '#f472b6', lineWidth: 2.5, cursor: 'pointer' },
           tooltip: { items: [{ field: 'restartLabel', name: 'Restart' }] },
           animate: false,
         });
         children.push({
           type: 'point',
           data: restartRowsFlat,
-          encode: { x: xField, y: yField, size: () => 3 },
+          encode: { x: xField, y: yField, size: () => 3.5 },
           style: { fill: '#f472b6', stroke: '#f472b6', lineWidth: 1 },
           tooltip: false,
           animate: false,
