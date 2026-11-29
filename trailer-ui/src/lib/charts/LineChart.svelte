@@ -4,7 +4,7 @@
   import { g2Theme, onChartThemeChange, adaptiveTicks, chartPalette } from './chartTheme.svelte';
   import { filterLineData, findNearestDatum, pointKey, toNum, loadFilterState, saveFilterState } from './lineFilter';
   import type { ExcludeRange, XWindow, FilterPersistState } from './lineFilter';
-  import { splitByRestarts } from './restarts';
+  import { splitByRestarts, unionRestartRows } from './restarts';
 
   interface DataPoint {
     step: number;
@@ -367,36 +367,35 @@
       const wt = Number(d.wall_time);
       if (Number.isFinite(st) && Number.isFinite(wt)) rawWtByKey.set(`${s}|${st}`, wt);
     }
-    const restartXs = staleSegments.map((s) => {
-      const r0 = s.rows[0];
-      if (!xIsTime) return toNum(r0.step);
-      const key = `${seriesField ? String(r0[seriesField] ?? '') : '_single'}|${toNum(r0.step)}`;
-      const raw = rawWtByKey.get(key) ?? Number(r0.wall_time);
+    // 统一重启点:倒退指纹行(残留段起点) ∪ meta/restart 续写点,按 step 去重。
+    // 倒退 = 残留旧数据(虚线段);续写点 = 干净恢复(无倒退也有标记)。
+    const restartRowsFlat: Array<Record<string, unknown>> = staleSegments.map((s, i) => {
+      const rawFirst = rawStale[i]?.rows[0];
+      const stepLabel = rawFirst ? toNum(rawFirst.step) : null;
+      return {
+        ...s.rows[0],
+        restartLabel:
+          stepLabel != null ? `stale data from step ${stepLabel}` : 'stale data',
+      };
+    });
+    const markSteps = new Map<number, string>();
+    for (const r of restartRowsFlat) markSteps.set(toNum(r.step), 'stale');
+    const resumePointRows: Array<Record<string, unknown>> = [];
+    for (const st of restartSteps ?? []) {
+      if (markSteps.has(st)) continue;
+      const row = plotData.find((r) => toNum(r.step) === st);
+      if (!row) continue;
+      resumePointRows.push({ ...row, restartLabel: `Restart (resume) — step ${st}` });
+      markSteps.set(st, 'resume');
+    }
+    const restartMarks = unionRestartRows(restartRowsFlat, resumePointRows);
+    const restartXs = restartMarks.map((r) => {
+      if (!xIsTime) return toNum(r.step);
+      const key = `${seriesField ? String(r[seriesField] ?? '') : '_single'}|${toNum(r.step)}`;
+      const raw = rawWtByKey.get(key) ?? Number(r.wall_time);
       const ms = !isNaN(raw) && raw > 0 && raw < 1e11 ? raw * 1000 : raw;
       return new Date(ms);
     });
-
-        const restartRowsFlat: Array<Record<string, unknown>> = staleSegments.map((s, i) => {
-          const rawFirst = rawStale[i]?.rows[0];
-          const stepLabel = rawFirst ? toNum(rawFirst.step) : null;
-          return {
-            ...s.rows[0],
-            restartLabel:
-              stepLabel != null ? `stale data from step ${stepLabel}` : 'stale data',
-          };
-        });
-        const markSteps = new Map<number, string>();
-        for (const r of restartRowsFlat) markSteps.set(toNum(r.step), 'stale');
-        // meta/restart 续写点(SDK 每次续写自动记录,权威重启来源):
-        // 覆盖"干净恢复无倒退"等倒退指纹照不到的场景;与倒退指纹按 step 去重。
-        const resumePointRows: Array<Record<string, unknown>> = [];
-        for (const st of restartSteps ?? []) {
-          if (markSteps.has(st)) continue;
-          const row = plotData.find((r) => toNum(r.step) === st);
-          if (!row) continue;
-          resumePointRows.push({ ...row, restartLabel: `Restart (resume) — step ${st}` });
-          markSteps.set(st, 'resume');
-        }
     if (staleSegments.length > 0 || resumePointRows.length > 0 || markers.length > 0) {
       const lineSpec: Record<string, unknown> = { ...options, data: mainData };
       delete lineSpec.animate;
@@ -445,7 +444,7 @@
         // 避免悬浮重复项。
         children.push({
           type: 'point',
-          data: restartRowsFlat,
+          data: restartMarks,
           encode: { x: xField, y: yField, size: () => 6 },
           // ⚠️ size 通道必须显式 identity scale:否则数值被比例尺映射吞掉
           //(渲染恒为默认 r≈4.5,改 encode.size 无效;lineWidth 等 style 键不受影响)
@@ -456,7 +455,7 @@
         });
         children.push({
           type: 'point',
-          data: restartRowsFlat,
+          data: restartMarks,
           encode: { x: xField, y: yField, size: () => 3 },
           scale: { size: { type: 'identity' } },
           style: { fill: '#f43f5e', stroke: '#f43f5e', lineWidth: 1, fillOpacity: 0.5 },

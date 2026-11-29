@@ -113,3 +113,23 @@ export function splitByRestarts<T extends Row>(points: T[], seriesField?: string
   }
   return out;
 }
+
+/**
+ * 合并两类重启来源,按 step 去重、按 step 升序返回:
+ * - rowsFlat:倒退指纹行(残留段起点,wall_time 倒退检测产出);
+ * - resumeRows:meta/restart 续写点(SDK 权威重启记录,覆盖干净恢复场景)。
+ */
+export function unionRestartRows<T extends Row>(
+  rowsFlat: T[],
+  resumeRows: T[],
+): T[] {
+  const seen = new Set<number>();
+  const out: T[] = [];
+  for (const r of [...rowsFlat, ...resumeRows]) {
+    const st = toNum(r.step);
+    if (!Number.isFinite(st) || seen.has(st)) continue;
+    seen.add(st);
+    out.push(r);
+  }
+  return out.sort((a, b) => toNum(a.step) - toNum(b.step));
+}
