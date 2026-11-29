@@ -59,8 +59,21 @@ impl PgStorage {
         .execute(&self.pool)
         .await?;
 
+        // metrics 同 step upsert(last-write-wins)迁移(与 sqlite.rs 同款,幂等):
+        // ① 去重历史重复行(ctid 最大 = 最新写入) ② drop 旧非唯一索引
+        // ③ 建唯一索引(唯一索引同等服务 (run_id,key,context,step) 查询计划)
         sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_metrics_run_key ON metrics(run_id, key, context, step)",
+            "DELETE FROM metrics a USING metrics b \
+             WHERE a.run_id = b.run_id AND a.key = b.key AND a.context = b.context \
+               AND a.step = b.step AND a.ctid < b.ctid",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("DROP INDEX IF EXISTS idx_metrics_run_key")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_metrics_unique ON metrics(run_id, key, context, step)",
         )
         .execute(&self.pool)
         .await?;
@@ -319,11 +332,14 @@ impl PgStorage {
 #[async_trait]
 impl Storage for PgStorage {
     async fn insert_metrics(&self, records: &[MetricRow]) -> StorageResult<()> {
+        // 同 step 重写 = 覆盖(last-write-wins,与 sqlite.rs 同款,见其注释)
         let mut tx = self.pool.begin().await?;
         for rec in records {
             sqlx::query(
                 "INSERT INTO metrics (run_id, step, wall_time, key, context, value)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (run_id, key, context, step)
+                 DO UPDATE SET value = EXCLUDED.value, wall_time = EXCLUDED.wall_time",
             )
             .bind(&rec.run_id)
             .bind(rec.step)

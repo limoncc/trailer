@@ -111,8 +111,22 @@ impl SqliteStorage {
         .execute(&self.pool)
         .await?;
 
+        // metrics 同 step upsert(last-write-wins)迁移:旧行为裸 INSERT 追加,
+        // resume 重写同一 step 会产生重复行。迁移三部曲(幂等):
+        //   ① drop 旧非唯一索引(同列前缀,唯一索引同等服务查询计划,写放大还减半)
+        //   ② 去重历史重复行(保留每组最大 rowid = 最新写入)
+        //   ③ 建唯一索引(IF NOT EXISTS,首启一次性构建,后续启动零开销)
+        sqlx::query("DROP INDEX IF EXISTS idx_metrics_run_key")
+            .execute(&self.pool)
+            .await?;
         sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_metrics_run_key ON metrics(run_id, key, context, step)",
+            "DELETE FROM metrics WHERE rowid NOT IN \
+             (SELECT MAX(rowid) FROM metrics GROUP BY run_id, key, context, step)",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_metrics_unique ON metrics(run_id, key, context, step)",
         )
         .execute(&self.pool)
         .await?;
@@ -372,11 +386,16 @@ impl SqliteStorage {
 #[async_trait]
 impl Storage for SqliteStorage {
     async fn insert_metrics(&self, records: &[MetricRow]) -> StorageResult<()> {
+        // 同 step 重写 = 覆盖(last-write-wins,TB/W&B 同款):resume 续训重跑
+        // step N 时新值覆盖旧值,而非追加重复行。依赖 run_migrations 建的
+        // idx_metrics_unique(run_id,key,context,step)。
         let mut tx = self.pool.begin().await?;
         for rec in records {
             sqlx::query(
                 "INSERT INTO metrics (run_id, step, wall_time, key, context, value)
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (run_id, key, context, step)
+                 DO UPDATE SET value = excluded.value, wall_time = excluded.wall_time",
             )
             .bind(&rec.run_id)
             .bind(rec.step)
