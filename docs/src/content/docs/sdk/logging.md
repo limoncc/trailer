@@ -33,15 +33,19 @@ t.log({"loss": 0.5, "accuracy": 0.91}, step=10)
 ## Resuming a run
 
 ```python
+t = Tracker(project="demo", name="exp1", resume="auto")              # deterministic id: same project+name → same run, auto-continue
 t = Tracker(project="demo", resume_from="run_a1b2c3")                # reuse the run_id, continue from last_step
 t = Tracker(project="demo", resume_from="run_a1b2c3", from_step=50)  # restart from a step-50 checkpoint: drop data after step 50
 ```
 
+- `resume="auto"` (or `True`) derives a **deterministic run id** from `(project, name)`: first call creates the run, re-running / checkpoint-resume automatically continues the same run — this is what the TRL / verl / AReaL integrations use. `resume="must"` raises if the run does not exist yet. Continuation is append + overwrite (same-step re-writes are updated, nothing is deleted) and writes a `meta/restart` marker metric
 - Pass the same `run_id` via `resume_from` to append data to a previous run instead of creating a new one. On first run, persist `t.run_id` (e.g. into a checkpoint file) so it can be restored later
 - On resume the SDK determines the run's last step and auto-increments from `last_step + 1`; with explicit `step=` you control the x-axis yourself
-- `from_step=N` (optional): **truncate-tail resume** — deletes all time-series data of the run with `step > N` (metrics / histograms / texts / figures / tables / media) and recomputes the run summary, then continues from `N + 1`. Use this when retraining from an earlier checkpoint (e.g. trained to step 84, restarting from the step-50 checkpoint): without truncation the stale steps 51–84 would overlap with the new run and corrupt charts, Compare, and Explore
+- `from_step=N` (optional): **truncate-tail resume** — deletes all time-series data of the run with `step > N` (metrics / histograms / texts / figures / tables / media) and recomputes the run summary, then continues from `N + 1`. Use this when retraining from an earlier checkpoint (e.g. trained to step 84, restarting from the step-50 checkpoint) and you want a clean curve; with plain continuation the stale steps 51–84 that never get re-run stay as-is (TensorBoard/W&B behave the same)
 - Resume negotiation: remote mode goes over HTTP (`POST /api/v1/runs/{id}/resume` + `GET /api/v1/runs/{id}/last_step`); local mode talks to the Rust storage directly via PyO3 — **no `trailer up` required** anymore
 - All three local storage backends support resuming (and truncation): SQLite (`storage="sqlite"`, default), file mode (`storage="file", data_dir="data"`), PostgreSQL (`storage="postgres"`)
+
+See [TRL / verl / AReaL integrations](/integrations/training-frameworks/) for zero-config resume in training frameworks.
 
 ## Lifecycle
 
