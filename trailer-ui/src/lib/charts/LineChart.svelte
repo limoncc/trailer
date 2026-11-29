@@ -4,6 +4,7 @@
   import { g2Theme, onChartThemeChange, adaptiveTicks, chartPalette } from './chartTheme.svelte';
   import { filterLineData, findNearestDatum, pointKey, toNum, loadFilterState, saveFilterState } from './lineFilter';
   import type { ExcludeRange, XWindow, FilterPersistState } from './lineFilter';
+  import { findRestarts } from './restarts';
 
   interface DataPoint {
     step: number;
@@ -144,6 +145,14 @@
   }
 
   function buildOptions(): Record<string, unknown> {
+    // 重启检测必须在 xIsTime Date 换算之前做(xField=wall_time 时顶部转换会把
+    // wall_time 变 Date,再参与秒→ms 启发式会双重换算)。用同一套行级过滤保证
+    // 标记与可见数据一致。
+    const rawFiltered = filterLineData(data as unknown as Array<Record<string, unknown>>, { xField, seriesField, xWindow, excludeRanges, excludePoints });
+    const restartRows = rawFiltered.some((d) => 'wall_time' in d)
+      ? findRestarts(rawFiltered, seriesField)
+      : [];
+
     // G2 v5 time scale requires Date objects (not numeric timestamps).
     // Convert second/ms timestamps to Date objects so G2 auto-detects time scale.
     let plotData: Array<Record<string, unknown>> = data as unknown as Array<Record<string, unknown>>;
@@ -307,26 +316,49 @@
       };
     }
 
-    // Add latest-point markers as big green dots (G2 native, no white border)
-    if (markers.length > 0) {
-      // Markers may be in sec/ms — convert to Date objects to match time axis.
-      // pulseMarker 标记随数据行进入渲染元素的 __data__,供元素级脉冲动画定位。
-      let plotMarkers: Array<Record<string, unknown>> = markers.map(m => ({ ...m, pulseMarker: 1 }));
-      if (xIsTime && markers.length > 0) {
-        plotMarkers = plotMarkers.map(m => {
-          const raw = Number(m.step);
-          const ms = !isNaN(raw) && raw > 0 && raw < 1e11 ? raw * 1000 : raw;
-          return { ...m, step: new Date(ms) };
-        });
-      }
-      // 窗口/排除区段外的最新点标记不画(markers 无 series 信息,点选排除不参与)
-      plotMarkers = filterLineData(plotMarkers, { xField: 'step', xWindow, excludeRanges });
+    // ─── 断点续训重启边界标记 + 最新点脉冲标记:任一存在 → view + children 形态 ───
+    // (restartRows 已在函数开头用原始行算好,见顶部注释)
+    const restartXs = restartRows.map((r) => {
+      if (!xIsTime) return toNum(r.step);
+      const raw = Number(r.wall_time);
+      const ms = !isNaN(raw) && raw > 0 && raw < 1e11 ? raw * 1000 : raw;
+      return new Date(ms);
+    });
+
+    if (restartXs.length > 0 || markers.length > 0) {
       const lineSpec = { ...options };
       delete lineSpec.animate;
       options.type = 'view';
-      options.children = [
-        lineSpec,
-        {
+      const children: Array<Record<string, unknown>> = [lineSpec];
+      if (restartXs.length > 0) {
+        // lineX 注入标线:data 直接给 x 值数组(MaybeTupleX),0→1 纵贯绘图区。
+        // 虚线琥珀色低调标记,不加开关。
+        children.push({
+          type: 'lineX',
+          data: restartXs,
+          style: {
+            stroke: '#f59e0b',
+            lineDash: [4, 4],
+            lineWidth: 1,
+            strokeOpacity: 0.85,
+          },
+          animate: false,
+        });
+      }
+      if (markers.length > 0) {
+        // Markers may be in sec/ms — convert to Date objects to match time axis.
+        // pulseMarker 标记随数据行进入渲染元素的 __data__,供元素级脉冲动画定位。
+        let plotMarkers: Array<Record<string, unknown>> = markers.map(m => ({ ...m, pulseMarker: 1 }));
+        if (xIsTime && markers.length > 0) {
+          plotMarkers = plotMarkers.map(m => {
+            const raw = Number(m.step);
+            const ms = !isNaN(raw) && raw > 0 && raw < 1e11 ? raw * 1000 : raw;
+            return { ...m, step: new Date(ms) };
+          });
+        }
+        // 窗口/排除区段外的最新点标记不画(markers 无 series 信息,点选排除不参与)
+        plotMarkers = filterLineData(plotMarkers, { xField: 'step', xWindow, excludeRanges });
+        children.push({
           type: 'point',
           data: plotMarkers,
           encode: { x: xField, y: yField },
@@ -339,8 +371,9 @@
             opacity: 0.9,
           },
           animate: false,
-        },
-      ];
+        });
+      }
+      options.children = children;
     }
 
     return options;

@@ -638,3 +638,59 @@ describe('LineChart smooth quick-toggle button', () => {
     unmount();
   });
 });
+
+// ── 断点续训重启边界标记:wall_time 倒退 → lineX 虚线注入 ──
+
+describe('LineChart restart markers', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+  });
+
+  const restartData = [
+    { step: 0, value: 1.0, wall_time: 1000 },
+    { step: 1, value: 0.9, wall_time: 1010 },
+    { step: 2, value: 0.8, wall_time: 1020 },
+    { step: 3, value: 0.7, wall_time: 5010 },
+    { step: 4, value: 0.6, wall_time: 1030 }, // 残留旧点(时钟倒退)
+  ];
+
+  it('injects lineX annotation at wall_time regression points', async () => {
+    const h = await mountLine({ data: restartData });
+    const opts = h.opts;
+    expect(opts.type).toBe('view');
+    const lineX = (opts.children as any[]).find((c) => c.type === 'lineX');
+    expect(lineX).toBeDefined();
+    expect(lineX.data).toEqual([4]); // step 视图:标记画在倒退点的 step 位置
+    expect(lineX.style.lineDash).toEqual([4, 4]);
+    h.unmount();
+  });
+
+  it('time view: lineX data uses wall_time of the regression row', async () => {
+    const h = await mountLine({ data: restartData, xIsTime: true, xField: 'wall_time' });
+    const opts = h.opts;
+    const lineX = (opts.children as any[]).find((c) => c.type === 'lineX');
+    expect(lineX).toBeDefined();
+    expect(lineX.data).toEqual([new Date(1030 * 1000)]); // time 视图:秒转 ms 的 Date
+    h.unmount();
+  });
+
+  it('no lineX when wall_time is monotonic', async () => {
+    const h = await mountLine({
+      data: [
+        { step: 0, value: 1.0, wall_time: 1000 },
+        { step: 1, value: 0.9, wall_time: 2000 },
+        { step: 2, value: 0.8, wall_time: 3000 },
+      ],
+    });
+    const opts = h.opts;
+    expect(opts.type).toBe('line'); // 保持单 mark 形态,零多余 children
+    h.unmount();
+  });
+
+  it('no lineX when rows lack wall_time entirely', async () => {
+    const h = await mountLine({ data: chartData });
+    expect(h.opts.type).toBe('line');
+    h.unmount();
+  });
+});

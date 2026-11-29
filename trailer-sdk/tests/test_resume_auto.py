@@ -177,6 +177,42 @@ class TestResumeAutoLocal:
         assert t3.run_id == t1.run_id
         t3.finish()
 
+    def test_resume_writes_meta_restart_marker(self, tmp_path):
+        """续写时自动写一条 meta/restart(key=restart, context=meta)精确标记重启。"""
+        db = str(tmp_path / "t.db")
+        t1 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        for s in range(3):
+            t1.log({"loss": 1.0}, step=s)
+        t1.finish()
+
+        t2 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        assert t2._step == 3
+        t2.log({"loss": 0.8}, step=3)
+        t2.finish()
+
+        con = sqlite3.connect(db)
+        try:
+            rows = con.execute(
+                "SELECT step, value FROM metrics WHERE key='restart' AND context='meta'"
+            ).fetchall()
+        finally:
+            con.close()
+        assert rows == [(3, 1.0)], f"meta/restart 应落在续写起点 step 3, got {rows}"
+
+    def test_fresh_run_has_no_restart_marker(self, tmp_path):
+        db = str(tmp_path / "t.db")
+        t = Tracker(project="p", name="fresh", resume="auto", db_path=db, auto_collect=False)
+        t.log({"loss": 1.0}, step=0)
+        t.finish()
+        con = sqlite3.connect(db)
+        try:
+            rows = con.execute(
+                "SELECT * FROM metrics WHERE key='restart'"
+            ).fetchall()
+        finally:
+            con.close()
+        assert rows == [], "全新 run 不应有重启标记"
+
 
 class _FakeResp(io.BytesIO):
     """urllib 响应桩：tracker 只调 .read()。"""

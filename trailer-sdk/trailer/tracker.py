@@ -143,7 +143,7 @@ class Tracker:
             resume_from: str | None = None,
             from_step: int | None = None,
             resume: bool | str | None = None,
-        auto_collect: bool = True,
+            auto_collect: bool = True,
         sweep_id: str | None = None,
         config: dict | None = None,
         metric_directions: dict | None = None,
@@ -181,6 +181,9 @@ class Tracker:
         self._last_sampled_step: int = -1     # 最近已采样的 step(采样线程写)
         self._sample_requested_step: int = -1  # 主线程请求采样的 step
         self._sample_event = threading.Event()
+        # 必须在 resume 标记块(构造器内会调 log→_notify_step)之前就位
+        self._monitor_running = False
+        self._monitor_thread = None
 
         # Select backend based on host (参数或环境变量)
         host = self._host
@@ -224,6 +227,7 @@ class Tracker:
                 self._resume_continue(from_step)
                 last = self._probe_last_step(self.run_id)
                 self._step = (last or 0) + 1
+                self._pending_restart_marker = True
             else:
                 self._step = 0  # 全新 run:按既有身份新建(auto 不截断不删除)
 
@@ -247,6 +251,17 @@ class Tracker:
         self._closed = False
         self._finished = False
 
+        # 断点续训标记(resume 协商置位):写一条 meta/restart(key=restart,
+        # context=meta,step=续写起点)。UI 端作为独立曲线精确标出重启事件,
+        # wall_time 即重启时刻——wall_time 倒退指纹只能覆盖"有残留旧点"的场景,
+        # 干净重启(旧点全部被覆盖)靠这条标记。
+        if getattr(self, '_pending_restart_marker', False):
+            self._pending_restart_marker = False
+            try:
+                self.log({"meta/restart": 1}, step=self._step)
+            except Exception:
+                pass
+
         # Start background flush thread
         self._thread = threading.Thread(target=self._flush_loop, daemon=True)
         self._thread.start()
@@ -256,8 +271,7 @@ class Tracker:
         self._heartbeat_thread.start()
 
         # Start hardware monitoring (CPU, memory, GPU)
-        self._monitor_running = False
-        self._monitor_thread = None
+        # (_monitor_running/_monitor_thread 已在构造器前段初始化,供早期 log 使用)
         if auto_collect:
             self._start_monitor()
 
