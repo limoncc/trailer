@@ -325,7 +325,7 @@
     const hasWallTime = plotData.some((d) => 'wall_time' in d);
     const segments = hasWallTime ? splitByRestarts(plotData, seriesField) : null;
     const staleSegments = segments ? segments.filter((s) => s.stale) : [];
-    const mainData = segments ? segments.flatMap((s) => (s.stale ? [] : s.rows)) : plotData;
+    let mainData = segments ? segments.flatMap((s) => (s.stale ? [] : s.rows)) : plotData;
     /// 复刻 G2 色板分配:色域按数据首次出现顺序 → 覆盖段用固定 stroke 不占色槽
     const seriesOrder: string[] = [];
     for (const r of mainData) {
@@ -338,8 +338,25 @@
       return palette[(i >= 0 ? i : seriesOrder.length) % palette.length];
     };
 
-    // 边界 x 坐标用原始 data 的 wall_time 查表:xIsTime 顶部转换会把 xField
-    // (=wall_time) 改写成 Date,从转换后的行再取秒→ms 会双重换算。
+    // 墙钟视图(xIsTime):splitByRestarts 内部按 step 重排会打乱时间排序——
+    // 主线与残留段覆盖 mark 都按 x 升序重排,保持折线沿时间先后连接。
+    if (xIsTime) {
+      mainData = [...mainData].sort((a, b) => toNum(a[xField]) - toNum(b[xField]));
+      for (const seg of staleSegments) {
+        seg.rows.sort((a, b) => toNum(a[xField]) - toNum(b[xField]));
+      }
+    }
+
+    // 边界 x 坐标与标签用原始行(data 未做 xIsTime Date 转换):转换后 xField
+    // (=wall_time) 已是 Date,再取秒→ms 会双重换算;墙钟视图下行内 step 已是
+    // ms 时间戳,标签必须取原始 step。
+    const rawRows = filterLineData(
+      data as unknown as Array<Record<string, unknown>>,
+      { xField, seriesField, xWindow, excludeRanges, excludePoints },
+    ).slice().sort((a, b) => toNum(a.step) - toNum(b.step));
+    const rawStale = rawRows.some((d) => 'wall_time' in d)
+      ? splitByRestarts(rawRows, seriesField).filter((s) => s.stale)
+      : [];
     const rawWtByKey = new Map<string, number>();
     for (const d of data as unknown as Array<Record<string, unknown>>) {
       const s = seriesField ? String(d[seriesField] ?? '') : '_single';
@@ -395,25 +412,33 @@
           },
           animate: false,
         });
-        // 重启点标记:琥珀空心圆 + 内实心小圆(同心 ◎),悬浮显示断点续训信息。
-        // 内点 tooltip:false,避免共享悬浮在该 step 出现重复项。
-        const restartRowsFlat = staleSegments.map((s) => ({
-          ...s.rows[0],
-          restartLabel: `断点续训 · step ${toNum(s.rows[0].step)} 起为未被重跑的旧数据`,
-        }));
+        // 重启点标记:琥珀空心圆(shape=hollow)+ 内实心小圆(同心 ◎),悬浮显示
+        // 断点续训信息(英文,界面文案惯例)。标签用原始 step(配对 rawStale,
+        // 墙钟视图下行内 step 已是 ms 时间戳);内点 tooltip:false 避免悬浮重复项。
+        const restartRowsFlat = staleSegments.map((s, i) => {
+          const rawFirst = rawStale[i]?.rows[0];
+          const stepLabel = rawFirst ? toNum(rawFirst.step) : null;
+          return {
+            ...s.rows[0],
+            restartLabel:
+              stepLabel != null
+                ? `Restart (resume) — stale data from step ${stepLabel}`
+                : 'Restart (resume)',
+          };
+        });
         children.push({
           type: 'point',
           data: restartRowsFlat,
-          encode: { x: xField, y: yField },
-          style: { fill: 'transparent', stroke: '#f59e0b', lineWidth: 2, r: 6, cursor: 'pointer' },
-          tooltip: { items: [{ field: 'restartLabel', name: '断点续训' }] },
+          encode: { x: xField, y: yField, shape: 'hollow' },
+          style: { fill: 'transparent', stroke: '#f59e0b', lineWidth: 2, r: 7, cursor: 'pointer' },
+          tooltip: { items: [{ field: 'restartLabel', name: 'Restart' }] },
           animate: false,
         });
         children.push({
           type: 'point',
           data: restartRowsFlat,
           encode: { x: xField, y: yField },
-          style: { fill: '#f59e0b', stroke: null, lineWidth: 0, r: 2.5 },
+          style: { fill: '#f59e0b', stroke: null, lineWidth: 0, r: 2 },
           tooltip: false,
           animate: false,
         });

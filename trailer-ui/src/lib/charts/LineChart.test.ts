@@ -788,13 +788,14 @@ describe('LineChart restart point markers', () => {
     const opts = h.opts;
     const pointMarks = (opts.children as any[]).filter((c) => c.type === 'point');
     expect(pointMarks.length).toBe(2);
-    // 外圈:空心圆(琥珀描边、透明填充)
+    // 外圈:空心圆(琥珀描边、hollow shape)
     const ring = pointMarks[0];
-    expect(ring.style.fill).toBe('transparent');
+    expect(ring.encode.shape).toBe('hollow');
     expect(ring.style.stroke).toBe('#f59e0b');
     expect(ring.data[0].step).toBe(3);
-    // 悬浮断点续训信息(datum 字段,经 field tooltip 显示)
-    expect(ring.data[0].restartLabel).toContain('断点续训');
+    // 悬浮断点续训信息(英文,datum 字段经 field tooltip 显示)
+    expect(ring.data[0].restartLabel).toContain('Restart (resume)');
+    expect(ring.data[0].restartLabel).toContain('step 3');
     expect(ring.tooltip.items[0].field).toBe('restartLabel');
     // 内点:实心小圆,半径小于外圈,禁用自身 tooltip(避免悬浮重复项)
     const dot = pointMarks[1];
@@ -809,6 +810,48 @@ describe('LineChart restart point markers', () => {
       { step: 1, value: 1.5, wall_time: 2000 },
     ] });
     expect(h.opts.type).toBe('line');
+    h.unmount();
+  });
+});
+
+describe('LineChart restart markers — wall view & english label', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+  });
+
+  const wallRestartData = [
+    { step: 0, value: 1.0, wall_time: 1000 },
+    { step: 1, value: 0.9, wall_time: 1010 },
+    { step: 2, value: 0.8, wall_time: 1020 },
+    { step: 3, value: 0.7, wall_time: 5010 },
+    { step: 4, value: 0.6, wall_time: 1030 }, // 残留旧点(时钟倒退)
+  ];
+
+  it('wall view: ring/dot marks exist and label uses raw step (not ms)', async () => {
+    const h = await mountLine({ data: wallRestartData, xIsTime: true, xField: 'wall_time' });
+    const pointMarks = (h.opts.children as any[]).filter((c) => c.type === 'point');
+    expect(pointMarks.length).toBe(2);
+    // 标签必须用原始 step(=4),不能是 wall 时间戳
+    expect(pointMarks[0].data[0].restartLabel).toContain('step 4');
+    expect(pointMarks[0].data[0].restartLabel).not.toMatch(/step \d{6,}/);
+    // 主线按时间升序(分段后不被 split 的 step 重排打乱)
+    const mainXs = (h.opts.data as Array<{ wall_time: Date }>).map((r) => r.wall_time.getTime());
+    expect([...mainXs].sort((a, b) => a - b)).toEqual(mainXs);
+    // 残留段覆盖 mark 的行同样按时间升序
+    const overlay = (h.opts.children as any[]).find(
+      (c) => c.type === 'line' && c.style?.lineDash
+    );
+    const oxs = (overlay.data as Array<{ wall_time: Date }>).map((r) => r.wall_time.getTime());
+    expect([...oxs].sort((a, b) => a - b)).toEqual(oxs);
+    h.unmount();
+  });
+
+  it('ring renders as hollow shape', async () => {
+    const h = await mountLine({ data: wallRestartData });
+    const ring = (h.opts.children as any[]).find((c) => c.type === 'point');
+    expect(ring.encode.shape).toBe('hollow');
+    expect(ring.style.lineWidth).toBeGreaterThanOrEqual(1.5);
     h.unmount();
   });
 });
