@@ -4,7 +4,7 @@
   import { g2Theme, onChartThemeChange, adaptiveTicks, chartPalette } from './chartTheme.svelte';
   import { filterLineData, findNearestDatum, pointKey, toNum, loadFilterState, saveFilterState } from './lineFilter';
   import type { ExcludeRange, XWindow, FilterPersistState } from './lineFilter';
-  import { findRestarts } from './restarts';
+  import { splitByRestarts } from './restarts';
 
   interface DataPoint {
     step: number;
@@ -146,12 +146,9 @@
 
   function buildOptions(): Record<string, unknown> {
     // 重启检测必须在 xIsTime Date 换算之前做(xField=wall_time 时顶部转换会把
-    // wall_time 变 Date,再参与秒→ms 启发式会双重换算)。用同一套行级过滤保证
-    // 标记与可见数据一致。
-    const rawFiltered = filterLineData(data as unknown as Array<Record<string, unknown>>, { xField, seriesField, xWindow, excludeRanges, excludePoints });
-    const restartRows = rawFiltered.some((d) => 'wall_time' in d)
-      ? findRestarts(rawFiltered, seriesField)
-      : [];
+    // wall_time 变 Date,再参与秒→ms 启发式会双重换算)。重启检测改在最终
+    // plotData 上做(见下方 segments),这里只做行级过滤的预过滤供兼容。
+    filterLineData(data as unknown as Array<Record<string, unknown>>, { xField, seriesField, xWindow, excludeRanges, excludePoints });
 
     // G2 v5 time scale requires Date objects (not numeric timestamps).
     // Convert second/ms timestamps to Date objects so G2 auto-detects time scale.
@@ -292,9 +289,10 @@
       animate: { enter: { type: 'waveIn' } }
     };
 
+    // 色板解析链:显式 colors → 图表主题色板(激活时) → 内置缺省(缺省态兜底,与历史一致)
+    // 提到分支外:重启残留段覆盖 mark 复用同一色板/取色逻辑(见下方 children 构建)
+    const palette = colors ?? chartPalette() ?? ['#3b82f6', '#ef4444', '#10b981', '#f59e0b', '#8b5cf6', '#ec4898', '#06b6d4', '#f97316', '#6366f1', '#14b8a6'];
     if (seriesField) {
-      // 色板解析链:显式 colors → 图表主题色板(激活时) → 内置缺省(缺省态兜底,与历史一致)
-      const palette = colors ?? chartPalette() ?? ['#3b82f6', '#ef4444', '#10b981', '#f59e0b', '#8b5cf6', '#ec4898', '#06b6d4', '#f97316', '#6366f1', '#14b8a6'];
       options.encode = {
         x: xField,
         y: yField,
@@ -319,31 +317,81 @@
       };
     }
 
-    // ─── 断点续训重启边界标记 + 最新点脉冲标记:任一存在 → view + children 形态 ───
-    // (restartRows 已在函数开头用原始行算好,见顶部注释)
-    const restartXs = restartRows.map((r) => {
-      if (!xIsTime) return toNum(r.step);
-      const raw = Number(r.wall_time);
+    // ─── 断点续训重启可视化 + 最新点脉冲标记:任一存在 → view + children 形态 ───
+    // 分段(restarts.ts splitByRestarts):残留旧点段(崩溃前写入、重跑未覆盖)
+    // 用同 run 色 + 虚线 + 半透明渲染,当前数据段保持实线——不引入新颜色/新
+    // 系列名,Explore 多 run 的"同 run 一色"语义不受影响;多次重启 = 多个
+    // 残留段,样式统一。边界用中性灰细竖线(不占 run 色)。
+    const hasWallTime = plotData.some((d) => 'wall_time' in d);
+    const segments = hasWallTime ? splitByRestarts(plotData, seriesField) : null;
+    const staleSegments = segments ? segments.filter((s) => s.stale) : [];
+    const mainData = segments ? segments.flatMap((s) => (s.stale ? [] : s.rows)) : plotData;
+    /// 复刻 G2 色板分配:色域按数据首次出现顺序 → 覆盖段用固定 stroke 不占色槽
+    const seriesOrder: string[] = [];
+    for (const r of mainData) {
+      if (!seriesField) break;
+      const v = String(r[seriesField] ?? '');
+      if (!seriesOrder.includes(v)) seriesOrder.push(v);
+    }
+    const seriesColor = (v: string): string => {
+      const i = seriesOrder.indexOf(v);
+      return palette[(i >= 0 ? i : seriesOrder.length) % palette.length];
+    };
+
+    // 边界 x 坐标用原始 data 的 wall_time 查表:xIsTime 顶部转换会把 xField
+    // (=wall_time) 改写成 Date,从转换后的行再取秒→ms 会双重换算。
+    const rawWtByKey = new Map<string, number>();
+    for (const d of data as unknown as Array<Record<string, unknown>>) {
+      const s = seriesField ? String(d[seriesField] ?? '') : '_single';
+      const st = toNum(d.step);
+      const wt = Number(d.wall_time);
+      if (Number.isFinite(st) && Number.isFinite(wt)) rawWtByKey.set(`${s}|${st}`, wt);
+    }
+    const restartXs = staleSegments.map((s) => {
+      const r0 = s.rows[0];
+      if (!xIsTime) return toNum(r0.step);
+      const key = `${seriesField ? String(r0[seriesField] ?? '') : '_single'}|${toNum(r0.step)}`;
+      const raw = rawWtByKey.get(key) ?? Number(r0.wall_time);
       const ms = !isNaN(raw) && raw > 0 && raw < 1e11 ? raw * 1000 : raw;
       return new Date(ms);
     });
 
-    if (restartXs.length > 0 || markers.length > 0) {
-      const lineSpec = { ...options };
+    if (staleSegments.length > 0 || markers.length > 0) {
+      const lineSpec: Record<string, unknown> = { ...options, data: mainData };
       delete lineSpec.animate;
       options.type = 'view';
+      options.data = mainData;
       const children: Array<Record<string, unknown>> = [lineSpec];
+      // 残留旧点段:虚线 + 半透明。多系列走 color 编码(共享视图色 scale,同 run
+      // 同色);单系列用固定 stroke(与主线的取色逻辑一致)。
+      for (const seg of staleSegments) {
+        const firstVal = seriesField ? String(seg.rows[0][seriesField] ?? '') : null;
+        const stroke = firstVal != null ? seriesColor(firstVal) : (color ?? chartPalette()?.[0] ?? '#2563eb');
+        children.push({
+          type: 'line',
+          data: seg.rows,
+          encode: { x: xField, y: yField },
+          style: {
+            stroke,
+            lineWidth,
+            lineDash: [4, 3],
+            strokeOpacity: 0.45,
+            ...(smooth ? { shape: 'smooth' } : {}),
+          },
+          animate: false,
+        });
+      }
       if (restartXs.length > 0) {
         // lineX 注入标线:data 直接给 x 值数组(MaybeTupleX),0→1 纵贯绘图区。
-        // 虚线琥珀色低调标记,不加开关。
+        // 中性灰细虚线只定位边界,颜色语义全部由曲线分段承担。
         children.push({
           type: 'lineX',
           data: restartXs,
           style: {
-            stroke: '#f59e0b',
-            lineDash: [4, 4],
+            stroke: '#94a3b8',
+            lineDash: [2, 3],
             lineWidth: 1,
-            strokeOpacity: 0.85,
+            strokeOpacity: 0.7,
           },
           animate: false,
         });

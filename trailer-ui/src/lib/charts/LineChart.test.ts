@@ -662,7 +662,44 @@ describe('LineChart restart markers', () => {
     const lineX = (opts.children as any[]).find((c) => c.type === 'lineX');
     expect(lineX).toBeDefined();
     expect(lineX.data).toEqual([4]); // step 视图:标记画在倒退点的 step 位置
-    expect(lineX.style.lineDash).toEqual([4, 4]);
+    expect(lineX.style.lineDash).toEqual([2, 3]); // 中性灰细虚线
+    expect(lineX.style.stroke).toBe('#94a3b8');
+    h.unmount();
+  });
+
+  it('renders stale tail as dashed translucent overlay; main line excludes it', async () => {
+    const h = await mountLine({ data: restartData });
+    const opts = h.opts;
+    // 主线(当前数据段)不含残留行
+    const mainSteps = (opts.data as Array<{ step: number }>).map((r) => r.step);
+    expect(mainSteps).toEqual([0, 1, 2, 3]);
+    // 残留段:同色系虚线半透明覆盖 mark
+    const overlay = (opts.children as any[]).find(
+      (c) => c.type === 'line' && c.style?.lineDash
+    );
+    expect(overlay).toBeDefined();
+    expect(overlay.data.map((r: { step: number }) => r.step)).toEqual([4]);
+    expect(overlay.style.lineDash).toEqual([4, 3]);
+    expect(overlay.style.strokeOpacity).toBe(0.45);
+    h.unmount();
+  });
+
+  it('multiple stale tails → one overlay per tail', async () => {
+    const h = await mountLine({
+      data: [
+        { step: 0, value: 2, wall_time: 100 },
+        { step: 1, value: 1.9, wall_time: 50 }, // 残留 1
+        { step: 2, value: 1.8, wall_time: 300 }, // 时钟爬回 → 当前
+        { step: 3, value: 1.7, wall_time: 200 }, // 残留 2
+        { step: 4, value: 1.6, wall_time: 400 },
+      ],
+    });
+    const overlays = (h.opts.children as any[]).filter(
+      (c) => c.type === 'line' && c.style?.lineDash
+    );
+    expect(overlays.length).toBe(2);
+    expect(overlays[0].data.map((r: { step: number }) => r.step)).toEqual([1]);
+    expect(overlays[1].data.map((r: { step: number }) => r.step)).toEqual([3]);
     h.unmount();
   });
 
@@ -671,7 +708,7 @@ describe('LineChart restart markers', () => {
     const opts = h.opts;
     const lineX = (opts.children as any[]).find((c) => c.type === 'lineX');
     expect(lineX).toBeDefined();
-    expect(lineX.data).toEqual([new Date(1030 * 1000)]); // time 视图:秒转 ms 的 Date
+    expect(lineX.data).toEqual([new Date(1030 * 1000)]); // time 视图:秒转 ms 的 Date(原始行查表,不双重换算)
     h.unmount();
   });
 
@@ -714,9 +751,10 @@ describe('LineChart time-view chronological order', () => {
       xIsTime: true,
       xField: 'wall_time',
     });
-    // xIsTime 转换后 x 值已是 Date(秒→ms);断言按 ms 时间戳升序
+    // xIsTime 转换后 x 值已是 Date(秒→ms);主线为当前数据段(残留行移入
+    // 虚线覆盖 mark),断言主线按 ms 时间戳升序
     const xs = (h.opts.data as Array<{ wall_time: Date }>).map((r) => r.wall_time.getTime());
-    expect(xs).toEqual([1000000, 1001000, 1002000, 1010000]);
+    expect(xs).toEqual([1000000, 1001000, 1010000]);
     h.unmount();
   });
 
