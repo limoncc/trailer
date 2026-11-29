@@ -435,7 +435,7 @@
           // ⚠️ size 通道必须显式 identity scale:否则数值被比例尺映射吞掉
           //(渲染恒为默认 r≈4.5,改 encode.size 无效;lineWidth 等 style 键不受影响)
           scale: { size: { type: 'identity' } },
-          style: { fill: 'transparent', stroke: '#f472b6', lineWidth: 1.5, cursor: 'pointer' },
+          style: { fill: 'transparent', stroke: '#f43f5e', lineWidth: 1.5, cursor: 'pointer' },
           tooltip: { items: [{ field: 'restartLabel', name: 'Restart' }] },
           animate: false,
         });
@@ -444,7 +444,7 @@
           data: restartRowsFlat,
           encode: { x: xField, y: yField, size: () => 3 },
           scale: { size: { type: 'identity' } },
-          style: { fill: '#f472b6', stroke: '#f472b6', lineWidth: 1, fillOpacity: 0.5 },
+          style: { fill: '#f43f5e', stroke: '#f43f5e', lineWidth: 1, fillOpacity: 0.5 },
           tooltip: false,
           animate: false,
         });
