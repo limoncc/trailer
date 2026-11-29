@@ -439,7 +439,7 @@
         children.push({
           type: 'point',
           data: restartRowsFlat,
-          encode: { x: xField, y: yField, size: () => 2.8 },
+          encode: { x: xField, y: yField, size: () => 3.2 },
           style: { fill: '#f472b6', stroke: '#f472b6', lineWidth: 1 },
           tooltip: false,
           animate: false,
