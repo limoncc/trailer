@@ -54,14 +54,19 @@ import { chartPalette } from './chartTheme.svelte';
   // so G2 draws two separate lines (raw transparent + smoothed solid).
   // Skip smoothing when data already has series (multi-run mode).
   let chartData = $derived.by(() => {
-    const mapped = data.map((p) => {
+    type ChartRow = { step: number; value: number; idx?: unknown; series?: string; wall_time?: number };
+    const mapped: ChartRow[] = data.map((p) => {
       const step = xField === 'wall_time' && (p as any).wall_time != null ? (p as any).wall_time * 1000 : p.step;
-      return { step, value: p.value, idx: (p as any).idx, ...(p as any).series ? { series: (p as any).series } : {} };
+      const row: ChartRow = { step, value: p.value, idx: (p as any).idx };
+      // wall_time 必须透传(LineChart 重启标记检测的输入,见 charts/restarts.ts)
+      if ((p as any).wall_time != null) row.wall_time = (p as any).wall_time;
+      if ((p as any).series) row.series = (p as any).series;
+      return row;
     });
     if (seriesField || smooth < 1 || mapped.length < 2) return mapped;
 
     // Raw series
-    const raw = mapped.map(p => ({ step: p.step, value: p.value, series: 'raw' }));
+    const raw = mapped.map(p => ({ ...p, series: 'raw' }));
     // Smoothed series (simple moving average)
     const win = smooth * 2 + 1;
     const smoothed = mapped.map((p, i) => {
@@ -69,7 +74,7 @@ import { chartPalette } from './chartTheme.svelte';
       const end = Math.min(mapped.length, i + Math.ceil(win / 2));
       const slice = mapped.slice(start, end);
       const avg = slice.reduce((s, q) => s + q.value, 0) / slice.length;
-      return { step: p.step, value: avg, series: 'smooth' };
+      return { ...p, value: avg, series: 'smooth' };
     });
     return [...raw, ...smoothed].sort((a, b) => {
       if (a.series < b.series) return -1;

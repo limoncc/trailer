@@ -296,7 +296,8 @@
 
   let lineData = $derived.by(() => {
     if (widget.type !== 'line') return [];
-    const rows: Array<{ step: number; value: number; series: string }> = [];
+    // wall_time 必须透传(LineChart 重启标记检测的输入,见 charts/restarts.ts)
+    const rows: Array<{ step: number; value: number; series: string; wall_time?: number }> = [];
     const xWall = widget.xKind === 'wall_time';
     const win = (widget.smooth ?? 0) * 2 + 1;
     for (const s of lineSeriesList) {
@@ -304,7 +305,11 @@
       const name = s.name;
       for (const g of s.groups) {
         const pts = g.points
-          .map((p) => ({ step: xWall && p.wall_time != null ? p.wall_time * 1000 : p.step, value: p.value }))
+          .map((p) => ({
+            step: xWall && p.wall_time != null ? p.wall_time * 1000 : p.step,
+            value: p.value,
+            ...(p.wall_time != null ? { wall_time: p.wall_time } : {}),
+          }))
           .sort((a, b) => a.step - b.step);
         if (lineSmoothOn && pts.length > 1) {
           for (const p of pts) rows.push({ ...p, series: `${name}__raw` });
@@ -312,7 +317,12 @@
           for (let i = 0; i < pts.length; i++) {
             const slice = pts.slice(Math.max(0, i - half), Math.min(pts.length, i + half + 1));
             const avg = slice.reduce((sum, q) => sum + q.value, 0) / slice.length;
-            rows.push({ step: pts[i].step, value: avg, series: `${name}__smooth` });
+            rows.push({
+              step: pts[i].step,
+              value: avg,
+              series: `${name}__smooth`,
+              ...(pts[i].wall_time != null ? { wall_time: pts[i].wall_time } : {}),
+            });
           }
         } else {
           for (const p of pts) rows.push({ ...p, series: name });

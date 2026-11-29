@@ -827,3 +827,50 @@ describe('WidgetContent diff visualization', () => {
     target.remove();
   });
 });
+
+// ── 断点续训重启标记:wall_time 倒退须透传到 LineChart 并注入 lineX ──
+
+describe('WidgetContent line — restart markers', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('passes wall_time through and injects lineX at the regression point', async () => {
+    // attempt1: step 0..2 旧时钟;续跑重写 step 3(新时钟);step 4 残留旧点 → 倒退
+    const pts = [
+      { step: 0, value: 2, idx: 0, wall_time: 1000 },
+      { step: 1, value: 1.5, idx: 1, wall_time: 1001 },
+      { step: 2, value: 1.2, idx: 2, wall_time: 1002 },
+      { step: 3, value: 1.4, idx: 3, wall_time: 2002 },
+      { step: 4, value: 1.0, idx: 4, wall_time: 1003 },
+    ];
+    const { target, component } = await mountContent(lineWidget(), {
+      metrics: [{ key: 'loss', context: '', points: pts }],
+    });
+    const spec = await lastSpec();
+    // ① 数据行必须携带 wall_time(LineChart 检测的输入)
+    const rows = spec!.data as Array<Record<string, unknown>>;
+    expect(rows.some((r) => 'wall_time' in r)).toBe(true);
+    // ② view+children 形态,且 lineX 标在倒退点的 step 位置
+    expect(spec!.type).toBe('view');
+    const lineX = ((spec!.children ?? []) as Array<Record<string, unknown>>).find(
+      (c) => c.type === 'lineX'
+    );
+    expect(lineX).toBeDefined();
+    expect(lineX!.data).toEqual([4]);
+    unmount(component);
+    target.remove();
+  });
+
+  it('no lineX when wall_time is monotonic', async () => {
+    const pts = [
+      { step: 0, value: 2, idx: 0, wall_time: 1000 },
+      { step: 1, value: 1.5, idx: 1, wall_time: 2000 },
+    ];
+    const { target, component } = await mountContent(lineWidget(), {
+      metrics: [{ key: 'loss', context: '', points: pts }],
+    });
+    const spec = await lastSpec();
+    expect(spec!.type).toBe('line');
+    unmount(component);
+    target.remove();
+  });
+});
