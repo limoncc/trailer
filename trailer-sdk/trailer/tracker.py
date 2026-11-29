@@ -8,6 +8,7 @@ Usage:
     tracker.finish()
 """
 
+import hashlib
 import json
 import math
 import os
@@ -103,6 +104,18 @@ def _pack_landscape(loss_grid, x_range=(-1.0, 1.0), y_range=(-1.0, 1.0), meta=No
     }
 
 
+def _derive_run_id(project: str, name: str) -> str:
+    """由 (project, name) 派生确定性 run id。
+
+    对齐 TensorBoard 的"确定性 logdir"语义：同 project+name 永远落到同一个 run，
+    断点续训/重跑时 `Tracker(resume="auto")` 自动续写，用户零配置。
+    """
+    if not name:
+        raise ValueError("resume='auto'/'must' requires an explicit name")
+    digest = hashlib.sha256(f"{project}\n{name}".encode("utf-8")).hexdigest()[:12]
+    return f"run_{digest}"
+
+
 class Tracker:
     """Experiment tracker — zero-config, non-blocking.
 
@@ -127,8 +140,9 @@ class Tracker:
         db_path: str = "trailer.db",
         storage: str | None = None,
         data_dir: str = "data",
-        resume_from: str | None = None,
-        from_step: int | None = None,
+            resume_from: str | None = None,
+            from_step: int | None = None,
+            resume: bool | str | None = None,
         auto_collect: bool = True,
         sweep_id: str | None = None,
         config: dict | None = None,
@@ -146,7 +160,21 @@ class Tracker:
         # 合并进 config,由 SummaryTap 读取后按方向计算 best
         if metric_directions:
             self.config["metric_directions"] = metric_directions
-        self.run_id = resume_from or f"run_{os.urandom(6).hex()}"
+        # run 身份解析（优先级 resume_from > resume > 随机）：
+        # - resume_from=<run_id>：显式旧 run id（原有行为）；
+        # - resume="<run_id>"：同上的别名写法；
+        # - resume=True/"auto"/"must"：确定性 id = _derive_run_id(project, name)，
+        #   断点续训自动续写同一 run（训练框架集成的基础，见 docs/训练框架集成方案.md）。
+        resume_auto = resume is True or resume == "auto"
+        resume_must = resume == "must"
+        if resume_from:
+            self.run_id = resume_from
+        elif isinstance(resume, str) and resume and not (resume_auto or resume_must):
+            self.run_id = resume
+        elif resume_auto or resume_must:
+            self.run_id = _derive_run_id(project, name or "")
+        else:
+            self.run_id = f"run_{os.urandom(6).hex()}"
         self._step: int = 0
         self._latest_step: int = 0  # 最新用户 step(硬件监控对齐用)
         # 硬件监控:step 驱动异步采样(每新 step 触发一次,对齐实验 step)+ 5s 时间兜底
@@ -178,43 +206,26 @@ class Tracker:
                 self.storage = "mock"
 
         # Resume 协商:remote 走 HTTP;local 直连 PyO3(不再依赖 trailer up 的 server)。
-        # from_step = 截断续训:删除该 run 中 step > from_step 的旧数据后再续训,
-        # 对应"从 checkpoint 重新训练"场景,避免旧区间与新数据重叠。
-        if resume_from:
+        # 先探测 run 是否存在(GET last_step / get_max_step),存在才走续写:
+        # - resume="auto" 语义 = 追加 + 覆盖(同 step 由存储层 upsert 保证 last-write-wins),
+        #   默认零删除;
+        # - from_step = 截断续训(显式 opt-in):删除该 run 中 step > from_step 的旧数据后
+        #   再续训,对应"从 checkpoint 重新训练"想要干净曲线的场景。
+        # 探测失败(如 server 瞬断)按全新 run 继续,不阻塞训练启动。
+        if resume_from or resume_auto or resume_must or (isinstance(resume, str) and bool(resume)):
             if from_step is not None and from_step < 0:
                 raise ValueError(f"from_step must be >= 0, got {from_step}")
-            if self._mode == "remote":
-                import urllib.request as _req
-                try:
-                    body = {} if from_step is None else {"from_step": int(from_step)}
-                    req = _req.Request(
-                        f"{self._host.rstrip('/')}/api/v1/runs/{resume_from}/resume",
-                        data=json.dumps(body).encode(),
-                        headers=self._auth_headers(),
-                        method="POST",
-                    )
-                    _req.urlopen(req)
-                    resp = _req.urlopen(
-                        _req.Request(
-                            f"{self._host.rstrip('/')}/api/v1/runs/{resume_from}/last_step",
-                            headers=self._auth_headers(),
-                        )
-                    )
-                    data = json.loads(resp.read())
-                    self._step = (data.get("last_step") or 0) + 1
-                except Exception as e:
-                    print(f"Trailer: resume failed: {e}")
-            elif self._mode == "local":
-                rust = self._backend._rust
-                try:
-                    if from_step is not None:
-                        rust.truncate_run_after(self.run_id, int(from_step))
-                    last = rust.get_max_step(self.run_id)
-                    self._step = (last or 0) + 1
-                except Exception as e:
-                    print(f"Trailer: resume failed: {e}")
+            last = self._probe_last_step(self.run_id)
+            if last is None and resume_must:
+                raise ValueError(
+                    f"resume='must': run '{self.run_id}' not found in project '{project}'"
+                )
+            if last is not None:
+                self._resume_continue(from_step)
+                last = self._probe_last_step(self.run_id)
+                self._step = (last or 0) + 1
             else:
-                print("Trailer: resume is not supported in mock mode")
+                self._step = 0  # 全新 run:按既有身份新建(auto 不截断不删除)
 
         # Create run entry in the database
         try:
@@ -256,6 +267,61 @@ class Tracker:
         if self._token:
             headers["authorization"] = f"Bearer {self._token}"
         return headers
+
+    def _probe_last_step(self, run_id: str):
+        """探测 run 当前最大 step;run 不存在(或还没有任何 metrics)返回 None。
+
+        remote 走 GET /runs/{id}/last_step(不存在/空 run 返回 null);
+        local 走 PyO3 get_max_step。探测失败按 None 处理(auto 视为全新 run,
+        不阻塞训练启动;must 语义的"存在但零 metrics"边界接受误报)。
+        """
+        if self._mode == "remote":
+            import urllib.request as _req
+            try:
+                req = _req.Request(
+                    f"{self._host.rstrip('/')}/api/v1/runs/{run_id}/last_step",
+                    headers=self._auth_headers(),
+                )
+                resp = _req.urlopen(req)
+                data = json.loads(resp.read())
+                step = data.get("last_step")
+                return int(step) if step is not None else None
+            except Exception as e:
+                print(f"Trailer: probe last_step failed: {e}")
+                return None
+        elif self._mode == "local":
+            try:
+                last = self._backend._rust.get_max_step(run_id)
+                return int(last) if last is not None else None
+            except Exception as e:
+                print(f"Trailer: probe last_step failed: {e}")
+                return None
+        return None  # mock mode
+
+    def _resume_continue(self, from_step):
+        """续写已存在的 run:remote 先 POST /resume(状态回 running + 可选截断);
+        local 可选截断(truncate_run_after 自带 SummaryTap 重置)。"""
+        if self._mode == "remote":
+            import urllib.request as _req
+            try:
+                body = {} if from_step is None else {"from_step": int(from_step)}
+                req = _req.Request(
+                    f"{self._host.rstrip('/')}/api/v1/runs/{self.run_id}/resume",
+                    data=json.dumps(body).encode(),
+                    headers=self._auth_headers(),
+                    method="POST",
+                )
+                _req.urlopen(req)
+            except Exception as e:
+                print(f"Trailer: resume failed: {e}")
+        elif self._mode == "local":
+            try:
+                if from_step is not None:
+                    self._backend._rust.truncate_run_after(self.run_id, int(from_step))
+            except Exception as e:
+                print(f"Trailer: resume failed: {e}")
+        else:
+            print("Trailer: resume is not supported in mock mode")
 
     def _hardware_env(self) -> Dict[str, Any]:
         """一次硬件探针,写入 run env.hardware(GPU 型号/显存总量等),供前端辨识设备。"""

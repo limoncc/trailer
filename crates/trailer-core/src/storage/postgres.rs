@@ -416,12 +416,13 @@ impl Storage for PgStorage {
     }
 
     async fn get_max_step(&self, run_id: &str) -> StorageResult<Option<i64>> {
-        let row: Option<(i64,)> =
-            sqlx::query_as("SELECT COALESCE(MAX(step), 0) FROM metrics WHERE run_id = $1")
+        // 无行 → NULL → None;有行但 MAX=0 → Some(0)(与 sqlite.rs 同款语义,见其注释)
+        let row: Option<(Option<i64>,)> =
+            sqlx::query_as("SELECT MAX(step) FROM metrics WHERE run_id = $1")
                 .bind(run_id)
                 .fetch_optional(&self.pool)
                 .await?;
-        Ok(row.map(|r| r.0).filter(|&v| v > 0))
+        Ok(row.and_then(|r| r.0))
     }
 
     async fn delete_metrics_for_run(&self, run_id: &str) -> StorageResult<()> {

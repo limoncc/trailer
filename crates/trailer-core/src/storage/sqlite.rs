@@ -475,12 +475,15 @@ impl Storage for SqliteStorage {
     }
 
     async fn get_max_step(&self, run_id: &str) -> StorageResult<Option<i64>> {
-        let row: Option<(i64,)> =
-            sqlx::query_as("SELECT COALESCE(MAX(step), 0) FROM metrics WHERE run_id = ?")
+        // 无行 → NULL → None；有行但 MAX=0 → Some(0)。
+        // ⚠️ 不能写 COALESCE(MAX(step),0)+filter(>0):那会把"只有 step 0 的 run"
+        // 误判为不存在,resume 协商(Tracker._probe_last_step / last_step 端点)随之误判。
+        let row: Option<(Option<i64>,)> =
+            sqlx::query_as("SELECT MAX(step) FROM metrics WHERE run_id = ?")
                 .bind(run_id)
                 .fetch_optional(&self.pool)
                 .await?;
-        Ok(row.map(|r| r.0).filter(|&v| v > 0))
+        Ok(row.and_then(|r| r.0))
     }
 
     async fn delete_metrics_for_run(&self, run_id: &str) -> StorageResult<()> {
