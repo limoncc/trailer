@@ -694,3 +694,42 @@ describe('LineChart restart markers', () => {
     h.unmount();
   });
 });
+
+describe('LineChart time-view chronological order', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+  });
+
+  it('xIsTime: rows are drawn in chronological order (restart jumps forward, not backward)', async () => {
+    // 断点续训的典型行序(step 序):续跑新点在残留旧点之前 → 按 step 连线会在
+    // 时间轴上先跳右再跳回;时间视图必须按 x 升序连接(与 TB 时间视图同形)
+    const h = await mountLine({
+      data: [
+        { step: 0, value: 2, wall_time: 1000 },
+        { step: 1, value: 1.9, wall_time: 1001 },
+        { step: 2, value: 1.8, wall_time: 1010 },
+        { step: 3, value: 1.7, wall_time: 1002 },
+      ],
+      xIsTime: true,
+      xField: 'wall_time',
+    });
+    // xIsTime 转换后 x 值已是 Date(秒→ms);断言按 ms 时间戳升序
+    const xs = (h.opts.data as Array<{ wall_time: Date }>).map((r) => r.wall_time.getTime());
+    expect(xs).toEqual([1000000, 1001000, 1002000, 1010000]);
+    h.unmount();
+  });
+
+  it('step view keeps step order (no re-sorting)', async () => {
+    const h = await mountLine({
+      data: [
+        { step: 0, value: 2, wall_time: 1000 },
+        { step: 3, value: 1.7, wall_time: 1002 },
+        { step: 1, value: 1.9, wall_time: 1001 },
+      ],
+    });
+    const steps = (h.opts.data as Array<{ step: number }>).map((r) => r.step);
+    expect(steps).toEqual([0, 3, 1]); // 输入序不动(step 视图语义不变)
+    h.unmount();
+  });
+});

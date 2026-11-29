@@ -162,6 +162,9 @@
         const ms = !isNaN(raw) && raw > 0 && raw < 1e11 ? raw * 1000 : raw;
         return { ...d, [xField]: new Date(ms) };
       });
+      // 时间视图按 x 升序连接(数据行序是 step 序):断点续训的残留旧行会让折线
+      // 在时间轴上来回跳;排序后与 TB 时间视图同形——重启表现为时间轴向前跳一个空档
+      plotData = [...plotData].sort((a, b) => toNum(a[xField]) - toNum(b[xField]));
     }
     // 框选窗口 + 排除(行级过滤 → scale.y 不钉 domain,y 随可见数据自适应)。
     // 放在 SMA 前:被排除的异常点不污染平滑窗口。
