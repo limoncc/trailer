@@ -129,7 +129,8 @@ class TestEnable:
         assert l2._trailer.run_id == l1._trailer.run_id, "同 exp/trial 必须续写同一 run"
         l2.commit(0, 1, 6, {"reward": 0.9})
         l2.close()
-        assert [r[0] for r in _rows(db)] == [5, 6]
+        # 只看 reward 序列(l2 续写时还会自动写一条 meta/restart 标记,见 M6)
+        assert [r[0] for r in _rows(db) if r[1] == "reward"] == [5, 6]
 
     def test_non_zero_rank_skips(self, ta, fake_areal, tmp_path, monkeypatch):
         db = str(tmp_path / "t.db")
