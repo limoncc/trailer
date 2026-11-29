@@ -93,9 +93,14 @@ class TestEnable:
         logger.commit(0, 0, 10, {"reward": 1.0, "timeperf/rollout__count": 8})
         logger.commit(0, 1, 11, {"reward": 0.8, "moe_balance/expert_loads": types.SimpleNamespace()})
         logger.close()
-        rows = dict((r[0], r[2]) for r in _rows(db))
-        # __count 键被过滤;非标量(wandb.Table 桩)被过滤;step 取 _last_commit_step
-        assert rows == {10: 1.0}, f"__count/非标量过滤 + step 单调, got {rows}"
+        rows = _rows(db)
+        by_step_key = {(r[0], r[1]): r[2] for r in rows}
+        # __count 键被过滤;非标量(wandb.Table 桩)被过滤;合法标量逐 commit 记录,
+        # step 取 _last_commit_step(单调)
+        assert by_step_key == {(10, "reward"): 1.0, (11, "reward"): 0.8}, (
+            f"__count/非标量过滤 + step 单调, got {by_step_key}"
+        )
+        assert not any("count" in r[1] or "expert_loads" in r[1] for r in rows)
 
     def test_close_finishes_run(self, ta, fake_areal, tmp_path, monkeypatch):
         db = str(tmp_path / "t.db")
