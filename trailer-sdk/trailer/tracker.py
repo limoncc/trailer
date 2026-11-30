@@ -184,6 +184,12 @@ class Tracker:
         # 必须在 resume 标记块(构造器内会调 log→_notify_step)之前就位
         self._monitor_running = False
         self._monitor_thread = None
+        # resume 动态截断状态(仅续写时置位;硬件采样不经 log(),不会误触发)
+        self._pending_restart_marker = False
+        self._resume_last_step: int | None = None  # 探测到的旧数据末步
+        self._resume_dynamic_truncate = False       # auto 家族:首个重跑 log 时截断
+        self._restart_resolved = False
+        self._restart_lock = threading.Lock()
 
         # Select backend based on host (参数或环境变量)
         host = self._host
@@ -228,6 +234,12 @@ class Tracker:
                 last = self._probe_last_step(self.run_id)
                 self._step = (last or 0) + 1
                 self._pending_restart_marker = True
+                self._resume_last_step = last or 0
+                # auto 家族且未显式 from_step:截断延迟到首个重跑 log(动态截断);
+                # 显式 from_step 已在 _resume_continue 立即截断,无需重复
+                self._resume_dynamic_truncate = (
+                    (resume_auto or resume_must) and from_step is None
+                )
             else:
                 self._step = 0  # 全新 run:按既有身份新建(auto 不截断不删除)
 
@@ -251,16 +263,10 @@ class Tracker:
         self._closed = False
         self._finished = False
 
-        # 断点续训标记(resume 协商置位):写一条 meta/restart(key=restart,
-        # context=meta,step=续写起点)。UI 端作为独立曲线精确标出重启事件,
-        # wall_time 即重启时刻——wall_time 倒退指纹只能覆盖"有残留旧点"的场景,
-        # 干净重启(旧点全部被覆盖)靠这条标记。
-        if getattr(self, '_pending_restart_marker', False):
-            self._pending_restart_marker = False
-            try:
-                self.log({"meta/restart": 1}, step=self._step)
-            except Exception:
-                pass
+        # 断点续训标记(resume 协商置位):延迟到首个 log 落定(见 _resolve_restart_marker)——
+        # 首个显式 step 是真实重启步的权威来源,重跑与否只有此刻才能判定:
+        # 重跑 → auto 家族动态截断后 marker 标到精确重启步;正常续写 → marker 标到 last+1。
+        # wall_time 倒退指纹只能覆盖"有残留旧点"的场景,这条标记互补干净重启场景。
 
         # Start background flush thread
         self._thread = threading.Thread(target=self._flush_loop, daemon=True)
@@ -461,11 +467,61 @@ class Tracker:
             self._sample_requested_step = step
             self._sample_event.set()
 
+    def _resolve_restart_marker(self, step: int) -> None:
+        """首个 log 落定 resume 语义(仅一次,幂等,见构造器标记块注释)。
+
+        首个显式 step 是真实重启步的权威来源:构造期只探得到旧数据末步
+        probed,是否"从 checkpoint 重跑"只有此刻才能确认——
+        - step <= probed(重跑):auto 家族同步截断 step >= step 的旧数据
+          (本地 truncate_run_after / 远端 POST resume 带 from_step=step-1;
+          先于本条数据入 buffer,无 flush 竞争),marker 标到精确重启步;
+        - 否则(正常续写/间隙) → marker 标到 probed+1,零删除(追加+upsert)。
+        截断失败不阻塞训练,回落追加语义。硬件采样不经 log(),不会误触发。
+        """
+        with self._restart_lock:
+            if self._restart_resolved:
+                return
+            self._restart_resolved = True
+            self._pending_restart_marker = False
+        probed = self._resume_last_step
+        if probed is None:
+            return  # 非 resume 场景(防御)
+        marker_step = probed + 1
+        if (
+            step <= probed
+            and self._resume_dynamic_truncate
+            and self._mode in ("remote", "local")
+        ):
+            try:
+                if self._mode == "remote":
+                    import urllib.request as _ur
+                    body = json.dumps({"from_step": int(step) - 1}).encode()
+                    req = _ur.Request(
+                        f"{self._host.rstrip('/')}/api/v1/runs/{self.run_id}/resume",
+                        data=body,
+                        headers=self._auth_headers(),
+                        method="POST",
+                    )
+                    _ur.urlopen(req, timeout=10)
+                else:
+                    self._backend._rust.truncate_run_after(self.run_id, int(step) - 1)
+                self._step = step + 1  # 后续无显式 step 的 log 从重写点自然接续
+                marker_step = step
+            except Exception as e:
+                print(f"Trailer: dynamic truncate on rewrite failed: {e}")
+        try:
+            self.log({"meta/restart": 1}, step=marker_step)
+        except Exception:
+            pass
+
     def log(self, metrics: Dict[str, Any], step: int | None = None) -> None:
         """Record metrics at a step. Microsecond return."""
         if step is None:
             step = self._step
             self._step += 1
+        # 断点续训收尾:首个 log 暴露真实重启步,重跑则先同步截断再落盘
+        if self._pending_restart_marker:
+            self._resolve_restart_marker(step)
         self._latest_step = max(self._latest_step, step)
         self._notify_step(self._latest_step)
 
@@ -1192,6 +1248,9 @@ class Tracker:
         if getattr(self, "_finished", False):
             return
         self._finished = True
+        # 兜底:resume 后一条 log 都没有,marker 也要落(零删除分支,标 last+1)
+        if self._pending_restart_marker:
+            self._resolve_restart_marker(self._step)
         self._monitor_running = False
         # 唤醒采样线程,让最后一次 step 的采样完成后再退出,避免最后一步系统信息丢失
         self._sample_event.set()

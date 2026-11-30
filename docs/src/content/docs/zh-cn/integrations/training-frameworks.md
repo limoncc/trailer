@@ -7,13 +7,14 @@ Trailer 为三个主流开源训练框架内置了适配器。`pip install trail
 
 ## Resume 语义
 
-三套互补机制处理训练中断:
+四套互补机制处理训练中断:
 
-- **自动续训** — 适配器以 `Tracker(resume="auto")` 建模:run id 由 `(project, name)` 派生。若该身份的 run 已存在,trailer 续写同一 run(状态自动回 running,step 从最后写入处继续),**从不删除数据**。
-- **同 step 覆盖** — 存储层把对 `(run, key, context, step)` 的重写当作更新(last-write-wins,TB/W&B 同款)。checkpoint 之间崩溃只会让"恢复后不再重跑"的 step 保留旧值,图上表现为正常数据点。
-- **重启标记** — 续写时 trailer 自动写一条 `meta/restart` 指标(step = 续写起点,wall_time = 重启时刻);UI 还会在图上检测到 wall_time 倒退处画琥珀色虚线。干净重启(旧点全部被覆盖)在 *Wall Time* x 轴视图里可见停机间隙。
+- **自动续训** — 适配器以 `Tracker(resume="auto")` 建模:run id 由 `(project, name)` 派生。若该身份的 run 已存在,trailer 续写同一 run(状态自动回 running,step 从最后写入处继续)。
+- **动态截断** — 框架在 logger 构造期拿不到 checkpoint 步(verl/AReaL 的 logger 创建早于/独立于 checkpoint 加载),但**首个指标 log 会暴露它**:框架总是显式传 `global_step`,首个 step ≤ 旧数据末步即判定"从 checkpoint 重跑"。此刻 trailer 删除该步及之后的旧数据,曲线从重启点保持干净——零配置获得 TB 覆盖式 logdir 的效果。checkpoint 之前的数据完整保留;截断失败回落追加语义(warn,不阻塞训练);正常向前续写(无 checkpoint 回退)不删任何数据。
+- **同 step 覆盖** — 存储层把对 `(run, key, context, step)` 的重写当作更新(last-write-wins,TB/W&B 同款)。
+- **重启标记** — 续写时 trailer 自动写一条 `meta/restart` 指标(step = **精确重启步**,wall_time = 重启时刻);UI 还会在图上检测到 wall_time 倒退处画虚线(仅 legacy 追加语义的数据会有残留段)。
 
-想要"干净续训"(删掉 checkpoint 之后的全部旧数据)?用底层 API:`Tracker(resume_from=<run_id>, from_step=<ckpt_step>)` 会截断该 run。
+想完整保留历史(W&B `resume="allow"` 同款追加语义)?用显式 run id:`Tracker(resume_from=<run_id>)` 从不删除——残留数据以虚线段 + 边界标记呈现。想精确控制截断点?`Tracker(resume="auto", from_step=<ckpt_step>)` 在构造期立即截断。
 
 ## TRL / transformers Trainer
 

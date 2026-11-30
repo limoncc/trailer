@@ -305,3 +305,229 @@ class TestResumeAutoRemote:
         }
         t, calls = self._tracker(monkeypatch, behavior)
         assert t._step == 0
+
+
+class TestDynamicTruncateOnFirstLog:
+    """auto-resume 动态截断：首个重跑 log（step <= 旧末步）到达时删除旧数据。
+
+    构造期只探得到旧数据末步 probed；真实重启步由框架首个显式 step log 暴露
+    （verl/AReaL/TRL 的 global_step 都显式传入）。此刻才知道"从 checkpoint
+    重跑"，同步截断 step >= 重跑步 的旧数据，曲线从重启点保持干净；
+    meta/restart 也因此能标到精确重启步（而非近似的 last+1）。
+    硬件采样不经 log()，不会误触发；正常续写/间隙续写零删除。
+    """
+
+    def _marker(self, db):
+        con = sqlite3.connect(db)
+        try:
+            return con.execute(
+                "SELECT step FROM metrics WHERE key='restart' AND context='meta' ORDER BY step"
+            ).fetchall()
+        finally:
+            con.close()
+
+    def test_rerun_truncates_old_data_and_marks_exact_step(self, tmp_path):
+        """attempt1 记 0..9，attempt2 auto 从 5 重跑到 7：
+        - step >= 5 的旧数据被删（9 消失，无残留段）
+        - 5..7 为新值，0..4 保留旧值
+        - meta/restart 落在真实重启步 5（而非近似的 last+1=10）"""
+        db = str(tmp_path / "t.db")
+        t1 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        for s in range(10):
+            t1.log({"loss": float(s)}, step=s)
+        t1.finish()
+
+        t2 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        assert t2._step == 10, "探测旧末步 9 → 步进从 10 继续"
+        for s in range(5, 8):
+            t2.log({"loss": 100.0 + s}, step=s)
+        t2.finish()
+
+        rows = _metrics(db)
+        steps = [s for s, _ in rows]
+        assert steps == [0, 1, 2, 3, 4, 5, 6, 7], f"step>=5 旧数据应被截断, got {steps}"
+        vals = dict(rows)
+        assert vals[4] == 4.0, "保留区间为旧值"
+        assert vals[5] == 105.0 and vals[7] == 107.0, "重写区间为新值"
+        assert self._marker(db) == [(5,)], f"marker 应落真实重启步 5, got {self._marker(db)}"
+
+    def test_forward_continuation_no_truncate(self, tmp_path):
+        """首个 log step = last+1（正常接续，无 checkpoint 回退）：零删除。"""
+        db = str(tmp_path / "t.db")
+        t1 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        for s in range(5):
+            t1.log({"loss": float(s)}, step=s)
+        t1.finish()
+
+        t2 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        t2.log({"loss": 99.0}, step=5)
+        t2.finish()
+
+        assert [s for s, _ in _metrics(db)] == [0, 1, 2, 3, 4, 5], "正常接续不删数据"
+        assert self._marker(db) == [(5,)], "marker 落续写点 last+1"
+
+    def test_gap_continuation_no_truncate(self, tmp_path):
+        """首个 log step > last+1（间隙续写）：零删除，marker 落 last+1。"""
+        db = str(tmp_path / "t.db")
+        t1 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        for s in range(5):
+            t1.log({"loss": float(s)}, step=s)
+        t1.finish()
+
+        t2 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        t2.log({"loss": 1.0}, step=10)
+        t2.finish()
+
+        assert [s for s, _ in _metrics(db)] == [0, 1, 2, 3, 4, 10], "间隙续写不删数据"
+        assert self._marker(db) == [(5,)], "marker 落 last+1（续写协商点）"
+
+    def test_rewrite_exactly_last_step(self, tmp_path):
+        """重写恰好最后一步（step == probed）：删 step>=last，新值覆盖。"""
+        db = str(tmp_path / "t.db")
+        t1 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        for s in range(5):
+            t1.log({"loss": float(s)}, step=s)
+        t1.finish()
+
+        t2 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        t2.log({"loss": 500.0}, step=4)
+        t2.finish()
+
+        rows = _metrics(db)
+        assert [s for s, _ in rows] == [0, 1, 2, 3, 4], "仅 step>=4 被截断重写"
+        assert dict(rows)[4] == 500.0, "末步为新值"
+
+    def test_resume_from_legacy_stays_append(self, tmp_path):
+        """resume_from（显式旧 id，非 auto 家族）保持追加语义：重跑不删。"""
+        db = str(tmp_path / "t.db")
+        t1 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        for s in range(5):
+            t1.log({"loss": float(s)}, step=s)
+        t1.finish()
+
+        t2 = Tracker(project="p", db_path=db, auto_collect=False, resume=t1.run_id)
+        t2.log({"loss": 42.0}, step=2)
+        t2.finish()
+
+        rows = _metrics(db)
+        assert [s for s, _ in rows] == [0, 1, 2, 3, 4], "legacy resume_from 零删除"
+        assert dict(rows)[4] == 4.0, "未被重跑的旧值保留（残留语义）"
+        assert dict(rows)[2] == 42.0, "重跑步 upsert 覆盖"
+
+    def test_finish_without_log_writes_marker(self, tmp_path):
+        """resume 后一条 log 都没有即 finish：兜底写 marker（last+1）。"""
+        db = str(tmp_path / "t.db")
+        t1 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        t1.log({"loss": 1.0}, step=0)
+        t1.finish()
+
+        t2 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        t2.finish()
+        assert self._marker(db) == [(1,)], "无 log 兜底 marker 落 last+1"
+
+    def test_explicit_from_step_not_double_truncate(self, tmp_path):
+        """auto + 显式 from_step：构造期已截断，首 log 不再重复截断/marker 归位。"""
+        db = str(tmp_path / "t.db")
+        t1 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        for s in range(10):
+            t1.log({"loss": float(s)}, step=s)
+        t1.finish()
+
+        t2 = Tracker(project="p", name="exp1", resume="auto", from_step=5,
+                     db_path=db, auto_collect=False)
+        assert t2._step == 6
+        t2.log({"loss": 60.0}, step=6)
+        t2.finish()
+
+        assert [s for s, _ in _metrics(db)] == [0, 1, 2, 3, 4, 5, 6]
+        assert self._marker(db) == [(6,)], "from_step 截断后续写 marker 落 6"
+
+    def test_rerun_from_zero_replaces_all(self, tmp_path):
+        """从 step 0 重训（step=0 <= probed）：全部旧数据删除，等价 from_step=-1+1。"""
+        db = str(tmp_path / "t.db")
+        t1 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        for s in range(5):
+            t1.log({"loss": float(s)}, step=s)
+        t1.finish()
+
+        t2 = Tracker(project="p", name="exp1", resume="auto", db_path=db, auto_collect=False)
+        t2.log({"loss": 7.0}, step=0)
+        t2.finish()
+
+        rows = _metrics(db)
+        assert [s for s, _ in rows] == [0], "从 0 重跑清空全部旧数据"
+        assert dict(rows)[0] == 7.0
+
+
+class TestRemoteDynamicTruncate:
+    """remote 模式动态截断：重跑检测触发 POST /resume 带 from_step=step-1。"""
+
+    HOST = "http://fake:5120"
+
+    def test_dynamic_truncate_posts_from_step(self, monkeypatch):
+        """构造期 POST /resume 无 from_step（零删除协商）；首个重跑 log(5)
+        触发第二次 POST /resume 带 from_step=4；有状态桩 last 9→4。"""
+        import urllib.request
+
+        state = {"last": 9}
+        truncates = []
+
+        def fake_urlopen(req, timeout=None):
+            url = req.full_url
+            body = getattr(req, "data", b"") or b""
+            if "/last_step" in url:
+                return _FakeResp(json.dumps({"last_step": state["last"]}).encode())
+            if "/resume" in url:
+                parsed = json.loads(body) if body else {}
+                if "from_step" in parsed:
+                    truncates.append(parsed["from_step"])
+                    state["last"] = parsed["from_step"]
+                return _FakeResp(b'{"status":"resumed"}')
+            if "/ingest" in url:
+                return _FakeResp(b'{"status":"ok"}')
+            if "/finish" in url:
+                return _FakeResp(b'{"status":"finished"}')
+            if "/api/v1/runs" in url:
+                return _FakeResp(b'{"status":"ok"}')
+            raise AssertionError(f"unexpected url: {url}")
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        t = Tracker(host=self.HOST, token="tk", project="p", name="exp1",
+                    resume="auto", auto_collect=False)
+        assert t._step == 10, "探测 last=9 → 步进从 10 继续"
+        t.log({"loss": 1.0}, step=5)
+        t.finish()
+
+        assert truncates == [4], f"首个重跑 log 应动态 POST from_step=4, got {truncates}"
+
+    def test_forward_continuation_no_second_post(self, monkeypatch):
+        """正常接续（step=last+1）：只有构造期一次 POST /resume，无第二次。"""
+        import urllib.request
+
+        truncates = []
+
+        def fake_urlopen(req, timeout=None):
+            url = req.full_url
+            body = getattr(req, "data", b"") or b""
+            if "/last_step" in url:
+                return _FakeResp(json.dumps({"last_step": 7}).encode())
+            if "/resume" in url:
+                parsed = json.loads(body) if body else {}
+                if "from_step" in parsed:
+                    truncates.append(parsed["from_step"])
+                return _FakeResp(b'{"status":"resumed"}')
+            if "/ingest" in url:
+                return _FakeResp(b'{"status":"ok"}')
+            if "/finish" in url:
+                return _FakeResp(b'{"status":"finished"}')
+            if "/api/v1/runs" in url:
+                return _FakeResp(b'{"status":"ok"}')
+            raise AssertionError(f"unexpected url: {url}")
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        t = Tracker(host=self.HOST, token="tk", project="p", name="exp1",
+                    resume="auto", auto_collect=False)
+        t.log({"loss": 1.0}, step=8)
+        t.finish()
+
+        assert truncates == [], "正常接续不应触发动态截断 POST"

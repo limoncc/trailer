@@ -7,13 +7,14 @@ Trailer ships adapters for the three most common open-source training frameworks
 
 ## Resume semantics
 
-Two complementary mechanisms handle broken training runs:
+Three complementary mechanisms handle broken training runs:
 
-- **Auto resume** — adapters create the Tracker with `Tracker(resume="auto")`: the run id is derived from `(project, name)`. If a run with that identity exists, trailer continues writing into it (state flips back to running, steps continue from the last written step). No data is ever deleted.
-- **Same-step upsert** — the storage layer treats a re-write of `(run, key, context, step)` as an update (last write wins, TensorBoard/W&B style). A crash between checkpoint save and the next save leaves stale rows only for steps the resumed run never re-executes; the chart shows those as normal points.
-- **Restart markers** — on continuation trailer writes a `meta/restart` metric (step = resume point, wall_time = restart time). The UI also draws dashed vertical lines wherever a wall-time regression is visible on a chart. Clean resumes (all stale points overwritten) show the downtime gap in the *Wall Time* x-view.
+- **Auto resume** — adapters create the Tracker with `Tracker(resume="auto")`: the run id is derived from `(project, name)`. If a run with that identity exists, trailer continues writing into it (state flips back to running, steps continue from the last written step).
+- **Dynamic truncation** — the framework cannot tell trailer the checkpoint step at construction time (verl/AReaL construct their logger before/away from checkpoint loading). But the first metric log reveals it: frameworks always pass an explicit `global_step`, and a first step at or below the previously seen last step means "resuming from a checkpoint". At that moment trailer deletes the old rows from that step onward, so the curve stays clean from the restart point — the same result as TensorBoard's overwrite-style logdir, with zero configuration. Steps before the checkpoint are kept; if the truncation call fails, trailer falls back to append semantics (warn, never block training). A resumed run that continues forward (no checkpoint rewind) deletes nothing.
+- **Same-step upsert** — the storage layer treats a re-write of `(run, key, context, step)` as an update (last write wins, TensorBoard/W&B style).
+- **Restart markers** — on continuation trailer writes a `meta/restart` metric (step = the exact restart step, wall_time = restart time). The UI also draws dashed vertical lines wherever a wall-time regression is visible on a chart (only relevant for legacy append-mode data, which keeps stale rows).
 
-Need a clean continuation instead (drop everything after the checkpoint step)? Use the low-level API manually: `Tracker(resume_from=<run_id>, from_step=<ckpt_step>)` truncates the run.
+Keep every historical point instead (W&B `resume="allow"`-style append)? Use the explicit run id: `Tracker(resume_from=<run_id>)` never deletes — stale rows stay visible as dashed segments with boundary markers. For precise control of the cut point, `Tracker(resume="auto", from_step=<ckpt_step>)` truncates immediately at construction.
 
 ## TRL / transformers Trainer
 
