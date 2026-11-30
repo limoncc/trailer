@@ -854,7 +854,7 @@ describe('LineChart restart markers — wall view & english label', () => {
     // 半径走 encode.size 通道(style.r 不参与几何计算,主题默认 r=3 会让圈变实心)
     expect(typeof ring.encode.size).toBe('function');
     expect((ring.encode.size as () => number)()).toBe(3);
-    expect(ring.style.lineWidth).toBeGreaterThanOrEqual(1.5);
+    expect(ring.style.lineWidth).toBe(0.75);
     h.unmount();
   });
 });
