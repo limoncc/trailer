@@ -8,6 +8,7 @@ Usage:
     tracker.finish()
 """
 
+import hashlib
 import json
 import math
 import os
@@ -103,6 +104,18 @@ def _pack_landscape(loss_grid, x_range=(-1.0, 1.0), y_range=(-1.0, 1.0), meta=No
     }
 
 
+def _derive_run_id(project: str, name: str) -> str:
+    """由 (project, name) 派生确定性 run id。
+
+    对齐 TensorBoard 的"确定性 logdir"语义：同 project+name 永远落到同一个 run，
+    断点续训/重跑时 `Tracker(resume="auto")` 自动续写，用户零配置。
+    """
+    if not name:
+        raise ValueError("resume='auto'/'must' requires an explicit name")
+    digest = hashlib.sha256(f"{project}\n{name}".encode("utf-8")).hexdigest()[:12]
+    return f"run_{digest}"
+
+
 class Tracker:
     """Experiment tracker — zero-config, non-blocking.
 
@@ -127,9 +140,10 @@ class Tracker:
         db_path: str = "trailer.db",
         storage: str | None = None,
         data_dir: str = "data",
-        resume_from: str | None = None,
-        from_step: int | None = None,
-        auto_collect: bool = True,
+            resume_from: str | None = None,
+            from_step: int | None = None,
+            resume: bool | str | None = None,
+            auto_collect: bool = True,
         sweep_id: str | None = None,
         config: dict | None = None,
         metric_directions: dict | None = None,
@@ -146,13 +160,36 @@ class Tracker:
         # 合并进 config,由 SummaryTap 读取后按方向计算 best
         if metric_directions:
             self.config["metric_directions"] = metric_directions
-        self.run_id = resume_from or f"run_{os.urandom(6).hex()}"
+        # run 身份解析（优先级 resume_from > resume > 随机）：
+        # - resume_from=<run_id>：显式旧 run id（原有行为）；
+        # - resume="<run_id>"：同上的别名写法；
+        # - resume=True/"auto"/"must"：确定性 id = _derive_run_id(project, name)，
+        #   断点续训自动续写同一 run（训练框架集成的基础，见 docs/训练框架集成方案.md）。
+        resume_auto = resume is True or resume == "auto"
+        resume_must = resume == "must"
+        if resume_from:
+            self.run_id = resume_from
+        elif isinstance(resume, str) and resume and not (resume_auto or resume_must):
+            self.run_id = resume
+        elif resume_auto or resume_must:
+            self.run_id = _derive_run_id(project, name or "")
+        else:
+            self.run_id = f"run_{os.urandom(6).hex()}"
         self._step: int = 0
         self._latest_step: int = 0  # 最新用户 step(硬件监控对齐用)
         # 硬件监控:step 驱动异步采样(每新 step 触发一次,对齐实验 step)+ 5s 时间兜底
         self._last_sampled_step: int = -1     # 最近已采样的 step(采样线程写)
         self._sample_requested_step: int = -1  # 主线程请求采样的 step
         self._sample_event = threading.Event()
+        # 必须在 resume 标记块(构造器内会调 log→_notify_step)之前就位
+        self._monitor_running = False
+        self._monitor_thread = None
+        # resume 动态截断状态(仅续写时置位;硬件采样不经 log(),不会误触发)
+        self._pending_restart_marker = False
+        self._resume_last_step: int | None = None  # 探测到的旧数据末步
+        self._resume_dynamic_truncate = False       # auto 家族:首个重跑 log 时截断
+        self._restart_resolved = False
+        self._restart_lock = threading.Lock()
 
         # Select backend based on host (参数或环境变量)
         host = self._host
@@ -178,43 +215,33 @@ class Tracker:
                 self.storage = "mock"
 
         # Resume 协商:remote 走 HTTP;local 直连 PyO3(不再依赖 trailer up 的 server)。
-        # from_step = 截断续训:删除该 run 中 step > from_step 的旧数据后再续训,
-        # 对应"从 checkpoint 重新训练"场景,避免旧区间与新数据重叠。
-        if resume_from:
+        # 先探测 run 是否存在(GET last_step / get_max_step),存在才走续写:
+        # - resume="auto" 语义 = 追加 + 覆盖(同 step 由存储层 upsert 保证 last-write-wins),
+        #   默认零删除;
+        # - from_step = 截断续训(显式 opt-in):删除该 run 中 step > from_step 的旧数据后
+        #   再续训,对应"从 checkpoint 重新训练"想要干净曲线的场景。
+        # 探测失败(如 server 瞬断)按全新 run 继续,不阻塞训练启动。
+        if resume_from or resume_auto or resume_must or (isinstance(resume, str) and bool(resume)):
             if from_step is not None and from_step < 0:
                 raise ValueError(f"from_step must be >= 0, got {from_step}")
-            if self._mode == "remote":
-                import urllib.request as _req
-                try:
-                    body = {} if from_step is None else {"from_step": int(from_step)}
-                    req = _req.Request(
-                        f"{self._host.rstrip('/')}/api/v1/runs/{resume_from}/resume",
-                        data=json.dumps(body).encode(),
-                        headers=self._auth_headers(),
-                        method="POST",
-                    )
-                    _req.urlopen(req)
-                    resp = _req.urlopen(
-                        _req.Request(
-                            f"{self._host.rstrip('/')}/api/v1/runs/{resume_from}/last_step",
-                            headers=self._auth_headers(),
-                        )
-                    )
-                    data = json.loads(resp.read())
-                    self._step = (data.get("last_step") or 0) + 1
-                except Exception as e:
-                    print(f"Trailer: resume failed: {e}")
-            elif self._mode == "local":
-                rust = self._backend._rust
-                try:
-                    if from_step is not None:
-                        rust.truncate_run_after(self.run_id, int(from_step))
-                    last = rust.get_max_step(self.run_id)
-                    self._step = (last or 0) + 1
-                except Exception as e:
-                    print(f"Trailer: resume failed: {e}")
+            last = self._probe_last_step(self.run_id)
+            if last is None and resume_must:
+                raise ValueError(
+                    f"resume='must': run '{self.run_id}' not found in project '{project}'"
+                )
+            if last is not None:
+                self._resume_continue(from_step)
+                last = self._probe_last_step(self.run_id)
+                self._step = (last or 0) + 1
+                self._pending_restart_marker = True
+                self._resume_last_step = last or 0
+                # auto 家族且未显式 from_step:截断延迟到首个重跑 log(动态截断);
+                # 显式 from_step 已在 _resume_continue 立即截断,无需重复
+                self._resume_dynamic_truncate = (
+                    (resume_auto or resume_must) and from_step is None
+                )
             else:
-                print("Trailer: resume is not supported in mock mode")
+                self._step = 0  # 全新 run:按既有身份新建(auto 不截断不删除)
 
         # Create run entry in the database
         try:
@@ -236,6 +263,11 @@ class Tracker:
         self._closed = False
         self._finished = False
 
+        # 断点续训标记(resume 协商置位):延迟到首个 log 落定(见 _resolve_restart_marker)——
+        # 首个显式 step 是真实重启步的权威来源,重跑与否只有此刻才能判定:
+        # 重跑 → auto 家族动态截断后 marker 标到精确重启步;正常续写 → marker 标到 last+1。
+        # wall_time 倒退指纹只能覆盖"有残留旧点"的场景,这条标记互补干净重启场景。
+
         # Start background flush thread
         self._thread = threading.Thread(target=self._flush_loop, daemon=True)
         self._thread.start()
@@ -245,8 +277,7 @@ class Tracker:
         self._heartbeat_thread.start()
 
         # Start hardware monitoring (CPU, memory, GPU)
-        self._monitor_running = False
-        self._monitor_thread = None
+        # (_monitor_running/_monitor_thread 已在构造器前段初始化,供早期 log 使用)
         if auto_collect:
             self._start_monitor()
 
@@ -256,6 +287,61 @@ class Tracker:
         if self._token:
             headers["authorization"] = f"Bearer {self._token}"
         return headers
+
+    def _probe_last_step(self, run_id: str):
+        """探测 run 当前最大 step;run 不存在(或还没有任何 metrics)返回 None。
+
+        remote 走 GET /runs/{id}/last_step(不存在/空 run 返回 null);
+        local 走 PyO3 get_max_step。探测失败按 None 处理(auto 视为全新 run,
+        不阻塞训练启动;must 语义的"存在但零 metrics"边界接受误报)。
+        """
+        if self._mode == "remote":
+            import urllib.request as _req
+            try:
+                req = _req.Request(
+                    f"{self._host.rstrip('/')}/api/v1/runs/{run_id}/last_step",
+                    headers=self._auth_headers(),
+                )
+                resp = _req.urlopen(req)
+                data = json.loads(resp.read())
+                step = data.get("last_step")
+                return int(step) if step is not None else None
+            except Exception as e:
+                print(f"Trailer: probe last_step failed: {e}")
+                return None
+        elif self._mode == "local":
+            try:
+                last = self._backend._rust.get_max_step(run_id)
+                return int(last) if last is not None else None
+            except Exception as e:
+                print(f"Trailer: probe last_step failed: {e}")
+                return None
+        return None  # mock mode
+
+    def _resume_continue(self, from_step):
+        """续写已存在的 run:remote 先 POST /resume(状态回 running + 可选截断);
+        local 可选截断(truncate_run_after 自带 SummaryTap 重置)。"""
+        if self._mode == "remote":
+            import urllib.request as _req
+            try:
+                body = {} if from_step is None else {"from_step": int(from_step)}
+                req = _req.Request(
+                    f"{self._host.rstrip('/')}/api/v1/runs/{self.run_id}/resume",
+                    data=json.dumps(body).encode(),
+                    headers=self._auth_headers(),
+                    method="POST",
+                )
+                _req.urlopen(req)
+            except Exception as e:
+                print(f"Trailer: resume failed: {e}")
+        elif self._mode == "local":
+            try:
+                if from_step is not None:
+                    self._backend._rust.truncate_run_after(self.run_id, int(from_step))
+            except Exception as e:
+                print(f"Trailer: resume failed: {e}")
+        else:
+            print("Trailer: resume is not supported in mock mode")
 
     def _hardware_env(self) -> Dict[str, Any]:
         """一次硬件探针,写入 run env.hardware(GPU 型号/显存总量等),供前端辨识设备。"""
@@ -381,11 +467,61 @@ class Tracker:
             self._sample_requested_step = step
             self._sample_event.set()
 
+    def _resolve_restart_marker(self, step: int) -> None:
+        """首个 log 落定 resume 语义(仅一次,幂等,见构造器标记块注释)。
+
+        首个显式 step 是真实重启步的权威来源:构造期只探得到旧数据末步
+        probed,是否"从 checkpoint 重跑"只有此刻才能确认——
+        - step <= probed(重跑):auto 家族同步截断 step >= step 的旧数据
+          (本地 truncate_run_after / 远端 POST resume 带 from_step=step-1;
+          先于本条数据入 buffer,无 flush 竞争),marker 标到精确重启步;
+        - 否则(正常续写/间隙) → marker 标到 probed+1,零删除(追加+upsert)。
+        截断失败不阻塞训练,回落追加语义。硬件采样不经 log(),不会误触发。
+        """
+        with self._restart_lock:
+            if self._restart_resolved:
+                return
+            self._restart_resolved = True
+            self._pending_restart_marker = False
+        probed = self._resume_last_step
+        if probed is None:
+            return  # 非 resume 场景(防御)
+        marker_step = probed + 1
+        if (
+            step <= probed
+            and self._resume_dynamic_truncate
+            and self._mode in ("remote", "local")
+        ):
+            try:
+                if self._mode == "remote":
+                    import urllib.request as _ur
+                    body = json.dumps({"from_step": int(step) - 1}).encode()
+                    req = _ur.Request(
+                        f"{self._host.rstrip('/')}/api/v1/runs/{self.run_id}/resume",
+                        data=body,
+                        headers=self._auth_headers(),
+                        method="POST",
+                    )
+                    _ur.urlopen(req, timeout=10)
+                else:
+                    self._backend._rust.truncate_run_after(self.run_id, int(step) - 1)
+                self._step = step + 1  # 后续无显式 step 的 log 从重写点自然接续
+                marker_step = step
+            except Exception as e:
+                print(f"Trailer: dynamic truncate on rewrite failed: {e}")
+        try:
+            self.log({"meta/restart": 1}, step=marker_step)
+        except Exception:
+            pass
+
     def log(self, metrics: Dict[str, Any], step: int | None = None) -> None:
         """Record metrics at a step. Microsecond return."""
         if step is None:
             step = self._step
             self._step += 1
+        # 断点续训收尾:首个 log 暴露真实重启步,重跑则先同步截断再落盘
+        if self._pending_restart_marker:
+            self._resolve_restart_marker(step)
         self._latest_step = max(self._latest_step, step)
         self._notify_step(self._latest_step)
 
@@ -1112,6 +1248,9 @@ class Tracker:
         if getattr(self, "_finished", False):
             return
         self._finished = True
+        # 兜底:resume 后一条 log 都没有,marker 也要落(零删除分支,标 last+1)
+        if self._pending_restart_marker:
+            self._resolve_restart_marker(self._step)
         self._monitor_running = False
         # 唤醒采样线程,让最后一次 step 的采样完成后再退出,避免最后一步系统信息丢失
         self._sample_event.set()

@@ -40,6 +40,9 @@ export default defineConfig({
           'sdk/configuration',
           'sdk/modes',
         ]},
+        { label: 'Integrations', translations: { 'zh-cn': '框架集成' }, items: [
+          'integrations/training-frameworks',
+        ]},
         { label: 'Web UI', items: [
           'ui/dashboard',
           'ui/run-details',

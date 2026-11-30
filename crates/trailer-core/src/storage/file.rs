@@ -278,7 +278,15 @@ impl Storage for FileStorage {
                 .read_json::<Vec<MetricRow>>(&path)
                 .await?
                 .unwrap_or_default();
-            existing.append(&mut rows);
+            // 同 step 重写 = 覆盖(last-write-wins,与 sqlite/pg 唯一索引语义一致):
+            // 后写替换同 (key,context,step) 旧行,而非追加重复
+            for new_row in rows.drain(..) {
+                if let Some(slot) = existing.iter_mut().find(|e| e.step == new_row.step) {
+                    *slot = new_row;
+                } else {
+                    existing.push(new_row);
+                }
+            }
             self.write_json(&path, &existing).await?;
         }
         Ok(())

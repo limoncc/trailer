@@ -228,6 +228,20 @@ async fn serve_disk(dir: &std::path::Path, path: &str) -> Response {
     }
     if let Ok(data) = tokio::fs::read(&file_path).await {
         let mime = mime_guess::from_path(&candidate).first_or_octet_stream();
+        // HTML 入口必须 no-cache:浏览器对无缓存头的文档做启发式缓存,前端
+        // 重新构建后(hash 资源名已变)用户仍加载旧 index.html → 引用失效的
+        // 旧 chunk,"改了没生效"。哈希资源(_app/immutable)不受影响。
+        if mime == "text/html" {
+            return (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/html"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+                data,
+            )
+                .into_response();
+        }
         return (
             StatusCode::OK,
             [(header::CONTENT_TYPE, mime.as_ref())],
@@ -237,7 +251,15 @@ async fn serve_disk(dir: &std::path::Path, path: &str) -> Response {
     }
     // SPA fallback:未知路径 → index.html
     if let Ok(index) = tokio::fs::read(dir.join("index.html")).await {
-        return (StatusCode::OK, [(header::CONTENT_TYPE, "text/html")], index).into_response();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/html"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            index,
+        )
+            .into_response();
     }
     StatusCode::NOT_FOUND.into_response()
 }

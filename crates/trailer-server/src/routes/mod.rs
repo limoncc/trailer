@@ -323,14 +323,25 @@ pub async fn query_metrics(
     let max_points = params.max_points.unwrap_or(1000);
     let is_incremental = params.after_step.is_some();
 
+    // 新鲜度指纹:缓存键并入 last_step——run 有新数据即换键,下一次轮询
+    // (5s)立刻看到新曲线,不再受 TTL 拖累。实时盯训练是核心场景:此前
+    // ingest 不失效缓存,远程训练与本地直写 sqlite 两种实时视图都最长
+    // 30s 停在旧曲线。MAX(step) 走 (run_id,…,step) 索引,毫秒级,远便宜
+    // 于 LTTB 冷查询;None(空 run)也参与键,truncate 后键变化同样即时生效。
+    let freshness = match state.store.get_max_step(&params.run_id).await {
+        Ok(s) => s.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+        Err(_) => "err".into(), // 探测失败退回纯 TTL 行为(键稳定即命中)
+    };
+
     // Build cache key (skip cache for incremental queries)
     let cache_key = if !is_incremental {
         Some(format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}",
             params.run_id,
             params.key.as_deref().unwrap_or(""),
             params.context.as_deref().unwrap_or(""),
-            max_points
+            max_points,
+            freshness
         ))
     } else {
         None
@@ -3120,12 +3131,7 @@ mod tests {
         let summary_tap = Arc::new(SummaryTap::new(query_store.clone()));
         let writer_tap = summary_tap.clone();
         tokio::spawn(async move {
-            run_ingestion_writer_with_taps(
-                rx,
-                query_store,
-                vec![Box::new(writer_tap)],
-            )
-            .await
+            run_ingestion_writer_with_taps(rx, query_store, vec![Box::new(writer_tap)]).await
         });
 
         let auth = Arc::new(Mutex::new(crate::auth::AuthState::new(store.clone()).await));
@@ -3570,7 +3576,11 @@ mod tests {
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "无 body 的旧调用应兼容");
-        assert_eq!(store.get_max_step("r_plain").await.unwrap(), Some(9), "不应截断");
+        assert_eq!(
+            store.get_max_step("r_plain").await.unwrap(),
+            Some(9),
+            "不应截断"
+        );
         let run = store.get_run("r_plain").await.unwrap().unwrap();
         assert_eq!(run.state, "running");
     }
@@ -3617,7 +3627,10 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["title"], "scaling law");
         // chart_defs 已删除:响应(整行序列化)不应再出现该字段
-        assert!(list[0].get("chart_defs").is_none(), "chart_defs must be gone from API");
+        assert!(
+            list[0].get("chart_defs").is_none(),
+            "chart_defs must be gone from API"
+        );
 
         // Update
         let body = serde_json::json!({

@@ -4,6 +4,7 @@
   import { g2Theme, onChartThemeChange, adaptiveTicks, chartPalette } from './chartTheme.svelte';
   import { filterLineData, findNearestDatum, pointKey, toNum, loadFilterState, saveFilterState } from './lineFilter';
   import type { ExcludeRange, XWindow, FilterPersistState } from './lineFilter';
+  import { splitByRestarts, unionRestartRows } from './restarts';
 
   interface DataPoint {
     step: number;
@@ -41,6 +42,8 @@
     smoothWindow?: number;
     /// Points to highlight on the chart (e.g. latest data point marker)
     markers?: Array<{ step: number; value: number; color?: string }>;
+    /// 断点续训重启点(meta/restart 指标的 step 列表)——渲染 ◎ 同心圆标记
+    restartSteps?: number[];
     /// 持久化标识：传入后 Select/Exclude 状态写入 localStorage 并在挂载时恢复
     /// （键 trailer-line-filter-<key>，按图表实例区分；缺省不持久化）
     storageKey?: string;
@@ -72,6 +75,7 @@
     yFormat,
     smoothWindow = 0,
     markers = [],
+    restartSteps = [],
     storageKey,
     initialFilter = null,
     onFilterChange,
@@ -144,6 +148,11 @@
   }
 
   function buildOptions(): Record<string, unknown> {
+    // 重启检测必须在 xIsTime Date 换算之前做(xField=wall_time 时顶部转换会把
+    // wall_time 变 Date,再参与秒→ms 启发式会双重换算)。重启检测改在最终
+    // plotData 上做(见下方 segments),这里只做行级过滤的预过滤供兼容。
+    filterLineData(data as unknown as Array<Record<string, unknown>>, { xField, seriesField, xWindow, excludeRanges, excludePoints });
+
     // G2 v5 time scale requires Date objects (not numeric timestamps).
     // Convert second/ms timestamps to Date objects so G2 auto-detects time scale.
     let plotData: Array<Record<string, unknown>> = data as unknown as Array<Record<string, unknown>>;
@@ -153,6 +162,9 @@
         const ms = !isNaN(raw) && raw > 0 && raw < 1e11 ? raw * 1000 : raw;
         return { ...d, [xField]: new Date(ms) };
       });
+      // 时间视图按 x 升序连接(数据行序是 step 序):断点续训的残留旧行会让折线
+      // 在时间轴上来回跳;排序后与 TB 时间视图同形——重启表现为时间轴向前跳一个空档
+      plotData = [...plotData].sort((a, b) => toNum(a[xField]) - toNum(b[xField]));
     }
     // 框选窗口 + 排除(行级过滤 → scale.y 不钉 domain,y 随可见数据自适应)。
     // 放在 SMA 前:被排除的异常点不污染平滑窗口。
@@ -280,9 +292,10 @@
       animate: { enter: { type: 'waveIn' } }
     };
 
+    // 色板解析链:显式 colors → 图表主题色板(激活时) → 内置缺省(缺省态兜底,与历史一致)
+    // 提到分支外:重启残留段覆盖 mark 复用同一色板/取色逻辑(见下方 children 构建)
+    const palette = colors ?? chartPalette() ?? ['#3b82f6', '#ef4444', '#10b981', '#f59e0b', '#8b5cf6', '#ec4898', '#06b6d4', '#f97316', '#6366f1', '#14b8a6'];
     if (seriesField) {
-      // 色板解析链:显式 colors → 图表主题色板(激活时) → 内置缺省(缺省态兜底,与历史一致)
-      const palette = colors ?? chartPalette() ?? ['#3b82f6', '#ef4444', '#10b981', '#f59e0b', '#8b5cf6', '#ec4898', '#06b6d4', '#f97316', '#6366f1', '#14b8a6'];
       options.encode = {
         x: xField,
         y: yField,
@@ -307,26 +320,163 @@
       };
     }
 
-    // Add latest-point markers as big green dots (G2 native, no white border)
-    if (markers.length > 0) {
-      // Markers may be in sec/ms — convert to Date objects to match time axis.
-      // pulseMarker 标记随数据行进入渲染元素的 __data__,供元素级脉冲动画定位。
-      let plotMarkers: Array<Record<string, unknown>> = markers.map(m => ({ ...m, pulseMarker: 1 }));
-      if (xIsTime && markers.length > 0) {
-        plotMarkers = plotMarkers.map(m => {
-          const raw = Number(m.step);
-          const ms = !isNaN(raw) && raw > 0 && raw < 1e11 ? raw * 1000 : raw;
-          return { ...m, step: new Date(ms) };
-        });
+    // ─── 断点续训重启可视化 + 最新点脉冲标记:任一存在 → view + children 形态 ───
+    // 分段(restarts.ts splitByRestarts):残留旧点段(崩溃前写入、重跑未覆盖)
+    // 用同 run 色 + 虚线 + 半透明渲染,当前数据段保持实线——不引入新颜色/新
+    // 系列名,Explore 多 run 的"同 run 一色"语义不受影响;多次重启 = 多个
+    // 残留段,样式统一。边界用中性灰细竖线(不占 run 色)。
+    const hasWallTime = plotData.some((d) => 'wall_time' in d);
+    const segments = hasWallTime ? splitByRestarts(plotData, seriesField) : null;
+    const staleSegments = segments ? segments.filter((s) => s.stale) : [];
+    let mainData = segments ? segments.flatMap((s) => (s.stale ? [] : s.rows)) : plotData;
+    /// 复刻 G2 色板分配:色域按数据首次出现顺序 → 覆盖段用固定 stroke 不占色槽
+    const seriesOrder: string[] = [];
+    for (const r of mainData) {
+      if (!seriesField) break;
+      const v = String(r[seriesField] ?? '');
+      if (!seriesOrder.includes(v)) seriesOrder.push(v);
+    }
+    const seriesColor = (v: string): string => {
+      const i = seriesOrder.indexOf(v);
+      return palette[(i >= 0 ? i : seriesOrder.length) % palette.length];
+    };
+
+    // 墙钟视图(xIsTime):splitByRestarts 内部按 step 重排会打乱时间排序——
+    // 主线与残留段覆盖 mark 都按 x 升序重排,保持折线沿时间先后连接。
+    if (xIsTime) {
+      mainData = [...mainData].sort((a, b) => toNum(a[xField]) - toNum(b[xField]));
+      for (const seg of staleSegments) {
+        seg.rows.sort((a, b) => toNum(a[xField]) - toNum(b[xField]));
       }
-      // 窗口/排除区段外的最新点标记不画(markers 无 series 信息,点选排除不参与)
-      plotMarkers = filterLineData(plotMarkers, { xField: 'step', xWindow, excludeRanges });
-      const lineSpec = { ...options };
+    }
+
+    // 边界 x 坐标与标签用原始行(data 未做 xIsTime Date 转换):转换后 xField
+    // (=wall_time) 已是 Date,再取秒→ms 会双重换算;墙钟视图下行内 step 已是
+    // ms 时间戳,标签必须取原始 step。
+    const rawRows = filterLineData(
+      data as unknown as Array<Record<string, unknown>>,
+      { xField, seriesField, xWindow, excludeRanges, excludePoints },
+    ).slice().sort((a, b) => toNum(a.step) - toNum(b.step));
+    const rawStale = rawRows.some((d) => 'wall_time' in d)
+      ? splitByRestarts(rawRows, seriesField).filter((s) => s.stale)
+      : [];
+    const rawWtByKey = new Map<string, number>();
+    for (const d of data as unknown as Array<Record<string, unknown>>) {
+      const s = seriesField ? String(d[seriesField] ?? '') : '_single';
+      const st = toNum(d.step);
+      const wt = Number(d.wall_time);
+      if (Number.isFinite(st) && Number.isFinite(wt)) rawWtByKey.set(`${s}|${st}`, wt);
+    }
+    // 统一重启点:倒退指纹行(残留段起点) ∪ meta/restart 续写点,按 step 去重。
+    // 倒退 = 残留旧数据(虚线段);续写点 = 干净恢复(无倒退也有标记)。
+    const restartRowsFlat: Array<Record<string, unknown>> = staleSegments.map((s, i) => {
+      const rawFirst = rawStale[i]?.rows[0];
+      const stepLabel = rawFirst ? toNum(rawFirst.step) : null;
+      return {
+        ...s.rows[0],
+        restartLabel:
+          stepLabel != null ? `stale data from step ${stepLabel}` : 'stale data',
+      };
+    });
+    const markSteps = new Map<number, string>();
+    for (const r of restartRowsFlat) markSteps.set(toNum(r.step), 'stale');
+    const resumePointRows: Array<Record<string, unknown>> = [];
+    for (const st of restartSteps ?? []) {
+      if (markSteps.has(st)) continue;
+      const row = plotData.find((r) => toNum(r.step) === st);
+      if (!row) continue;
+      resumePointRows.push({ ...row, restartLabel: `Restart (resume) — step ${st}` });
+      markSteps.set(st, 'resume');
+    }
+    const restartMarks = unionRestartRows(restartRowsFlat, resumePointRows);
+    const restartXs = restartMarks.map((r) => {
+      if (!xIsTime) return toNum(r.step);
+      const key = `${seriesField ? String(r[seriesField] ?? '') : '_single'}|${toNum(r.step)}`;
+      const raw = rawWtByKey.get(key) ?? Number(r.wall_time);
+      const ms = !isNaN(raw) && raw > 0 && raw < 1e11 ? raw * 1000 : raw;
+      return new Date(ms);
+    });
+    if (staleSegments.length > 0 || resumePointRows.length > 0 || markers.length > 0) {
+      const lineSpec: Record<string, unknown> = { ...options, data: mainData };
       delete lineSpec.animate;
       options.type = 'view';
-      options.children = [
-        lineSpec,
-        {
+      options.data = mainData;
+      const children: Array<Record<string, unknown>> = [lineSpec];
+      // 残留旧点段:虚线 + 半透明。多系列走 color 编码(共享视图色 scale,同 run
+      // 同色);单系列用固定 stroke(与主线的取色逻辑一致)。
+      for (const seg of staleSegments) {
+        const firstVal = seriesField ? String(seg.rows[0][seriesField] ?? '') : null;
+        const stroke = firstVal != null ? seriesColor(firstVal) : (color ?? chartPalette()?.[0] ?? '#2563eb');
+        children.push({
+          type: 'line',
+          data: seg.rows,
+          encode: { x: xField, y: yField },
+          style: {
+            stroke,
+            lineWidth,
+            lineDash: [4, 3],
+            strokeOpacity: 0.45,
+            ...(smooth ? { shape: 'smooth' } : {}),
+          },
+          animate: false,
+        });
+      }
+      if (restartXs.length > 0) {
+        // lineX 注入标线:data 直接给 x 值数组(MaybeTupleX),0→1 纵贯绘图区。
+        // 中性灰细虚线只定位边界,颜色语义全部由曲线分段承担。
+        children.push({
+          type: 'lineX',
+          data: restartXs,
+          style: {
+            stroke: '#94a3b8',
+            lineDash: [2, 3],
+            lineWidth: 1,
+            strokeOpacity: 0.7,
+          },
+          animate: false,
+        });
+        // 重启点标记:粉色空心大圆 + 内实心小圆(同心 ◎),悬浮显示断点续训信息。
+        // ⚠️ 半径必须走 encode.size 通道(函数式常量):style.r 不参与几何计算
+        // (G2 用主题默认 r=3 建路径,此前"空心圈"被内点填成实心圆的根因);
+        // encode.shape 字符串也会被当作字段名解析,均不可用(已实证)。
+        // 标签取原始 step(配对 rawStale,墙钟视图下行内 step 已是 ms 时间戳),
+        // 文案短句(过长会把悬浮框 name 列挤成逐字母换行);内点 tooltip:false
+        // 避免悬浮重复项。
+        children.push({
+          type: 'point',
+          data: restartMarks,
+          encode: { x: xField, y: yField, size: () => 3 },
+          // ⚠️ size 通道必须显式 identity scale:否则数值被比例尺映射吞掉
+          //(渲染恒为默认 r≈4.5,改 encode.size 无效;lineWidth 等 style 键不受影响)
+          scale: { size: { type: 'identity' } },
+          style: { fill: 'transparent', stroke: '#f43f5e', lineWidth: 0.75, cursor: 'pointer' },
+          tooltip: { items: [{ field: 'restartLabel', name: 'Restart' }] },
+          animate: false,
+        });
+        children.push({
+          type: 'point',
+          data: restartMarks,
+          encode: { x: xField, y: yField, size: () => 1.8 },
+          scale: { size: { type: 'identity' } },
+          style: { fill: '#f43f5e', stroke: '#f43f5e', lineWidth: 1, fillOpacity: 0.5 },
+          tooltip: false,
+          animate: false,
+        });
+      }
+      if (markers.length > 0) {
+        // Markers may be in sec/ms — convert to Date objects to match time axis.
+        // pulseMarker 标记随数据行进入渲染元素的 __data__,供元素级脉冲动画定位。
+        let plotMarkers: Array<Record<string, unknown>> = markers.map(m => ({ ...m, pulseMarker: 1 }));
+        if (xIsTime && markers.length > 0) {
+          plotMarkers = plotMarkers.map(m => {
+            const raw = Number(m.step);
+            const ms = !isNaN(raw) && raw > 0 && raw < 1e11 ? raw * 1000 : raw;
+            return { ...m, step: new Date(ms) };
+          });
+        }
+        // 窗口/排除区段外的最新点标记不画(markers 无 series 信息,点选排除不参与)
+        plotMarkers = filterLineData(plotMarkers, { xField: 'step', xWindow, excludeRanges });
+        children.push({
           type: 'point',
           data: plotMarkers,
           encode: { x: xField, y: yField },
@@ -339,8 +489,9 @@
             opacity: 0.9,
           },
           animate: false,
-        },
-      ];
+        });
+      }
+      options.children = children;
     }
 
     return options;
