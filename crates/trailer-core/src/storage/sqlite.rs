@@ -27,13 +27,23 @@ impl SqliteStorage {
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
+            // 连接 30s 强制回收:WAL 读快照随连接生命周期钉住,同文件被其他进程
+            // (本地模式 SDK 直写)持续追加时,长驻旧连接可能读到过期快照——
+            // 表现为 UI 轮询拿到陈旧曲线(max_step 不变→LTTB 缓存键不换)。
+            // 回收后新连接必见最新提交;配合 server 侧缓存键含 last_step,
+            // 活跃 run 的 5s 轮询即时反映新数据。
+            .max_lifetime(Some(std::time::Duration::from_secs(30)))
             // cache_size/mmap_size 是 per-connection pragma(默认页缓存仅 ~2MB,大库
             // 冷查询全靠磁盘;64MB 页缓存 + 256MB mmap)——须在每条连接建立时执行,
             // 事后 raw PRAGMA 只影响执行它的单条连接,sqlx 0.8 无对应 options 方法
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
-                    let _ = sqlx::query("PRAGMA cache_size = -65536").execute(&mut *conn).await;
-                    let _ = sqlx::query("PRAGMA mmap_size = 268435456").execute(&mut *conn).await;
+                    let _ = sqlx::query("PRAGMA cache_size = -65536")
+                        .execute(&mut *conn)
+                        .await;
+                    let _ = sqlx::query("PRAGMA mmap_size = 268435456")
+                        .execute(&mut *conn)
+                        .await;
                     Ok(())
                 })
             })
@@ -515,7 +525,14 @@ impl Storage for SqliteStorage {
 
     async fn truncate_after_step(&self, run_id: &str, keep_step: i64) -> StorageResult<()> {
         // 1) 删除 6 张时序表中 step > keep_step 的行(与 delete_run 涉及的带 step 表一致)
-        for table in ["metrics", "histograms", "texts", "figures", "tables", "media"] {
+        for table in [
+            "metrics",
+            "histograms",
+            "texts",
+            "figures",
+            "tables",
+            "media",
+        ] {
             sqlx::query(&format!(
                 "DELETE FROM {table} WHERE run_id = ? AND step > ?"
             ))
