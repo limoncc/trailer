@@ -27,13 +27,23 @@ impl SqliteStorage {
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
+            // 连接 30s 强制回收:WAL 读快照随连接生命周期钉住,同文件被其他进程
+            // (本地模式 SDK 直写)持续追加时,长驻旧连接可能读到过期快照——
+            // 表现为 UI 轮询拿到陈旧曲线(max_step 不变→LTTB 缓存键不换)。
+            // 回收后新连接必见最新提交;配合 server 侧缓存键含 last_step,
+            // 活跃 run 的 5s 轮询即时反映新数据。
+            .max_lifetime(Some(std::time::Duration::from_secs(30)))
             // cache_size/mmap_size 是 per-connection pragma(默认页缓存仅 ~2MB,大库
             // 冷查询全靠磁盘;64MB 页缓存 + 256MB mmap)——须在每条连接建立时执行,
             // 事后 raw PRAGMA 只影响执行它的单条连接,sqlx 0.8 无对应 options 方法
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
-                    let _ = sqlx::query("PRAGMA cache_size = -65536").execute(&mut *conn).await;
-                    let _ = sqlx::query("PRAGMA mmap_size = 268435456").execute(&mut *conn).await;
+                    let _ = sqlx::query("PRAGMA cache_size = -65536")
+                        .execute(&mut *conn)
+                        .await;
+                    let _ = sqlx::query("PRAGMA mmap_size = 268435456")
+                        .execute(&mut *conn)
+                        .await;
                     Ok(())
                 })
             })
@@ -111,8 +121,22 @@ impl SqliteStorage {
         .execute(&self.pool)
         .await?;
 
+        // metrics 同 step upsert(last-write-wins)迁移:旧行为裸 INSERT 追加,
+        // resume 重写同一 step 会产生重复行。迁移三部曲(幂等):
+        //   ① drop 旧非唯一索引(同列前缀,唯一索引同等服务查询计划,写放大还减半)
+        //   ② 去重历史重复行(保留每组最大 rowid = 最新写入)
+        //   ③ 建唯一索引(IF NOT EXISTS,首启一次性构建,后续启动零开销)
+        sqlx::query("DROP INDEX IF EXISTS idx_metrics_run_key")
+            .execute(&self.pool)
+            .await?;
         sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_metrics_run_key ON metrics(run_id, key, context, step)",
+            "DELETE FROM metrics WHERE rowid NOT IN \
+             (SELECT MAX(rowid) FROM metrics GROUP BY run_id, key, context, step)",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_metrics_unique ON metrics(run_id, key, context, step)",
         )
         .execute(&self.pool)
         .await?;
@@ -372,11 +396,16 @@ impl SqliteStorage {
 #[async_trait]
 impl Storage for SqliteStorage {
     async fn insert_metrics(&self, records: &[MetricRow]) -> StorageResult<()> {
+        // 同 step 重写 = 覆盖(last-write-wins,TB/W&B 同款):resume 续训重跑
+        // step N 时新值覆盖旧值,而非追加重复行。依赖 run_migrations 建的
+        // idx_metrics_unique(run_id,key,context,step)。
         let mut tx = self.pool.begin().await?;
         for rec in records {
             sqlx::query(
                 "INSERT INTO metrics (run_id, step, wall_time, key, context, value)
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (run_id, key, context, step)
+                 DO UPDATE SET value = excluded.value, wall_time = excluded.wall_time",
             )
             .bind(&rec.run_id)
             .bind(rec.step)
@@ -475,12 +504,15 @@ impl Storage for SqliteStorage {
     }
 
     async fn get_max_step(&self, run_id: &str) -> StorageResult<Option<i64>> {
-        let row: Option<(i64,)> =
-            sqlx::query_as("SELECT COALESCE(MAX(step), 0) FROM metrics WHERE run_id = ?")
+        // 无行 → NULL → None；有行但 MAX=0 → Some(0)。
+        // ⚠️ 不能写 COALESCE(MAX(step),0)+filter(>0):那会把"只有 step 0 的 run"
+        // 误判为不存在,resume 协商(Tracker._probe_last_step / last_step 端点)随之误判。
+        let row: Option<(Option<i64>,)> =
+            sqlx::query_as("SELECT MAX(step) FROM metrics WHERE run_id = ?")
                 .bind(run_id)
                 .fetch_optional(&self.pool)
                 .await?;
-        Ok(row.map(|r| r.0).filter(|&v| v > 0))
+        Ok(row.and_then(|r| r.0))
     }
 
     async fn delete_metrics_for_run(&self, run_id: &str) -> StorageResult<()> {
@@ -493,7 +525,14 @@ impl Storage for SqliteStorage {
 
     async fn truncate_after_step(&self, run_id: &str, keep_step: i64) -> StorageResult<()> {
         // 1) 删除 6 张时序表中 step > keep_step 的行(与 delete_run 涉及的带 step 表一致)
-        for table in ["metrics", "histograms", "texts", "figures", "tables", "media"] {
+        for table in [
+            "metrics",
+            "histograms",
+            "texts",
+            "figures",
+            "tables",
+            "media",
+        ] {
             sqlx::query(&format!(
                 "DELETE FROM {table} WHERE run_id = ? AND step > ?"
             ))

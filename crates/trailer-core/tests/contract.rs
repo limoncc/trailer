@@ -2182,3 +2182,164 @@ async fn file_truncate_clears_summary_when_empty() {
     contract_truncate_clears_summary_when_empty(store).await;
     cleanup("trunc2");
 }
+
+// ─── metrics 同 step upsert(last-write-wins,resume 重写语义,三后端契约) ───
+async fn contract_metrics_upsert(store: Arc<dyn Storage>) {
+    let run = RunMeta {
+        run_id: "up1".into(),
+        project: "up".into(),
+        group_name: None,
+        name: None,
+        state: "running".into(),
+        config: serde_json::json!({}),
+        env: serde_json::json!({}),
+        git_commit: None,
+        sweep_id: None,
+        created_at: 1000.0,
+        heartbeat_at: None,
+        tags: None,
+        owner_id: None,
+    };
+    store.upsert_run(&run).await.expect("upsert run");
+
+    fn mk(step: i64, value: f64, wall: f64) -> MetricRow {
+        MetricRow {
+            run_id: "up1".into(),
+            step,
+            wall_time: wall,
+            key: "loss".into(),
+            context: "train".into(),
+            value,
+        }
+    }
+
+    // 首轮写入 steps 0..4(崩溃尝试)
+    let first: Vec<MetricRow> = (0..5)
+        .map(|i| mk(i, 1.0 - i as f64 * 0.1, 1000.0 + i as f64))
+        .collect();
+    store.insert_metrics(&first).await.expect("first insert");
+
+    // resume 重写 steps 2..4:同 step 新值 + 新 wall_time → 必须覆盖而非追加
+    let rewrite: Vec<MetricRow> = (2..5).map(|i| mk(i, 0.5, 2000.0 + i as f64)).collect();
+    store
+        .insert_metrics(&rewrite)
+        .await
+        .expect("rewrite insert");
+
+    let got = store
+        .query_metrics(&MetricQuery {
+            run_id: Some("up1".into()),
+            key: Some("loss".into()),
+            context: Some("train".into()),
+            ..Default::default()
+        })
+        .await
+        .expect("query");
+    assert_eq!(
+        got.len(),
+        5,
+        "同 step 重写必须覆盖而非追加(5 行而非 8 行), got steps {:?}",
+        got.iter().map(|r| r.step).collect::<Vec<_>>()
+    );
+    for r in &got {
+        if r.step >= 2 {
+            assert!(
+                (r.value - 0.5).abs() < 1e-9,
+                "step {} 应为重写值 0.5, got {}",
+                r.step,
+                r.value
+            );
+            assert!(
+                r.wall_time >= 2000.0,
+                "step {} wall_time 应为新写入值",
+                r.step
+            );
+        }
+    }
+
+    // 截断 + 边界 step 重写:keep=1 删 step>1,重写边界 step 1 → 无重复
+    store.truncate_after_step("up1", 1).await.expect("truncate");
+    store
+        .insert_metrics(&[mk(1, 0.9, 3000.0)])
+        .await
+        .expect("boundary rewrite");
+    let got2 = store
+        .query_metrics(&MetricQuery {
+            run_id: Some("up1".into()),
+            ..Default::default()
+        })
+        .await
+        .expect("query2");
+    assert_eq!(
+        got2.len(),
+        2,
+        "截断+边界重写后应为 step 0,1 各一行, got {:?}",
+        got2.iter().map(|r| r.step).collect::<Vec<_>>()
+    );
+    let s1 = got2.iter().find(|r| r.step == 1).expect("step1 row");
+    assert!(
+        (s1.value - 0.9).abs() < 1e-9,
+        "边界 step 1 应被重写覆盖, got {}",
+        s1.value
+    );
+
+    // get_max_step:有数据但 MAX(step)=0 → Some(0)(不得误判为不存在)
+    let run2 = RunMeta {
+        run_id: "up2".into(),
+        project: "up".into(),
+        group_name: None,
+        name: None,
+        state: "running".into(),
+        config: serde_json::json!({}),
+        env: serde_json::json!({}),
+        git_commit: None,
+        sweep_id: None,
+        created_at: 1000.0,
+        heartbeat_at: None,
+        tags: None,
+        owner_id: None,
+    };
+    store.upsert_run(&run2).await.expect("upsert run2");
+    store
+        .insert_metrics(&[MetricRow {
+            run_id: "up2".into(),
+            step: 0,
+            wall_time: 1000.0,
+            key: "loss".into(),
+            context: "train".into(),
+            value: 1.0,
+        }])
+        .await
+        .expect("insert up2");
+    assert_eq!(
+        store.get_max_step("up2").await.expect("max up2"),
+        Some(0),
+        "只有 step 0 的 run 应返回 Some(0) 而非 None"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_metrics_upsert_same_step_last_write_wins() {
+    let store = trailer_core::storage::new_sqlite_storage("sqlite::memory:")
+        .await
+        .expect("failed to open in-memory SQLite");
+    contract_metrics_upsert(store).await;
+}
+
+#[tokio::test]
+async fn file_metrics_upsert_same_step_last_write_wins() {
+    let store = file_store("upsert").await;
+    contract_metrics_upsert(store).await;
+    cleanup("upsert");
+}
+
+#[cfg(feature = "pg")]
+#[tokio::test]
+async fn pg_metrics_upsert_same_step_last_write_wins() {
+    let url = std::env::var("TRAILER_PG_URL")
+        .unwrap_or_else(|_| "postgres://trailer:trailer@127.0.0.1:5432/trailer_test".into());
+    let store = trailer_core::storage::new_pg_storage(&url)
+        .await
+        .expect("failed to open PG");
+    contract_metrics_upsert(store).await;
+}

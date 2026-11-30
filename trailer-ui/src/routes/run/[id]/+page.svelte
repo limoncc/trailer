@@ -134,10 +134,17 @@
     return m.context ? `${m.key}[${m.context}]` : m.key;
   }
 
+
   /// Parse comma-separated keywords (support Chinese commas)
   function parseFilter(input: string): string[] {
     return input.split(/[,，]/).map(k => k.trim()).filter(Boolean);
   }
+
+  /// 断点续训重启点:meta/restart 指标(SDK 每次续写自动记录)的 step 列表,
+  /// 传给所有 MetricCard → LineChart 渲染粉色 ◎(与倒退指纹互补,覆盖干净恢复场景)。
+  let restartSteps = $derived(
+    (metrics.find((m) => m.key === 'restart' && m.context === 'meta')?.points ?? []).map((p) => p.step),
+  );
 
   let visibleMetrics = $derived(metrics.filter(m => {
     if (hidden.has(metricId(m))) return false;
@@ -417,6 +424,7 @@
                 key={m.key}
                 context={m.context}
                 data={m.points}
+                restartSteps={restartSteps}
                 running={runState === 'running'}
                 deviceName={gpuNames.get(m.context) ?? ''}
                 onMoveUp={i > 0 ? () => moveMetric(i, -1) : undefined}
