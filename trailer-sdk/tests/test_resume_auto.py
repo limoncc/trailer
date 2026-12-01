@@ -297,6 +297,35 @@ class TestResumeAutoRemote:
         resume_posts = [u for m, u in calls if m == "POST" and "/resume" in u]
         assert len(resume_posts) == 1
 
+    def test_remote_rewrite_from_zero_sends_from_step_minus_one(self, monkeypatch):
+        """从 step 0 重跑(全清重写):动态截断必须发 from_step=-1 而非被
+        服务端 `from_step >= 0` 校验拒绝(曾 400 静默回落追加语义,旧点残留)。"""
+        import urllib.request
+
+        truncates = []
+
+        def fake_urlopen(req, timeout=None):
+            url = req.full_url
+            body = getattr(req, "data", b"") or b""
+            if "/last_step" in url:
+                return _FakeResp(json.dumps({"last_step": 42}).encode())
+            if "/resume" in url and body:
+                parsed = json.loads(body)
+                if "from_step" in parsed:
+                    truncates.append(parsed["from_step"])
+                return _FakeResp(b'{"status":"resumed"}')
+            if "/api/v1/runs" in url:
+                return _FakeResp(b'{"status":"ok"}')
+            raise AssertionError(f"unexpected url: {url}")
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        t = Tracker(host=self.HOST, token="tk", project="p", name="exp0",
+                    resume="auto", auto_collect=False)
+        t.log({"loss": 1.0}, step=0)
+
+        assert truncates == [-1], f"step=0 重跑应发 from_step=-1, got {truncates}"
+        assert t._step == 1, "截断全清后步进从 1 接续"
+
     def test_remote_probe_error_treated_as_fresh(self, monkeypatch):
         """探测失败（如 server 瞬断）：warn 后按全新 run 继续，不阻塞训练启动。"""
         behavior = {
@@ -531,3 +560,70 @@ class TestRemoteDynamicTruncate:
         t.finish()
 
         assert truncates == [], "正常接续不应触发动态截断 POST"
+
+
+class TestResumeAutoFileMode:
+    """本地 file 模式(storage="file")的 resume 全链路——此前只有 sqlite 被测过,
+    file 后端的探测(get_max_step)/动态截断(truncate_after_step)/marker 落库
+    在 SDK 层零覆盖。文件布局: data/<project>/<run_id>/metrics/<key>@<context>.json
+    """
+
+    def _steps(self, data_dir, project, run_id, key="loss", context=""):
+        import json as _json
+        from pathlib import Path
+
+        p = Path(data_dir) / project / run_id / "metrics" / f"{key}@{context}.json"
+        if not p.exists():
+            return []
+        return sorted(r["step"] for r in _json.loads(p.read_text()))
+
+    def _marker(self, data_dir, project, run_id):
+        import json as _json
+        from pathlib import Path
+
+        p = Path(data_dir) / project / run_id / "metrics" / "restart@meta.json"
+        if not p.exists():
+            return []
+        return sorted(r["step"] for r in _json.loads(p.read_text()))
+
+    def test_file_mode_dynamic_truncate_and_marker(self, tmp_path):
+        """file 模式:checkpoint 重跑 → 截断 30..49 + marker 落精确重启步 30。"""
+        data_dir = str(tmp_path / "data")
+        t1 = Tracker(project="p", name="exp1", storage="file", data_dir=data_dir,
+                     resume="auto", auto_collect=False)
+        for s in range(50):
+            t1.log({"loss": 1.0}, step=s)
+        t1.finish()
+
+        t2 = Tracker(project="p", name="exp1", storage="file", data_dir=data_dir,
+                     resume="auto", auto_collect=False)
+        assert t2.run_id == t1.run_id, "file 模式确定性 id 应复用同一 run"
+        assert t2._step == 50, f"应探测 file 后端 last=49 并续写自 50, got {t2._step}"
+        for s in range(30, 70):
+            t2.log({"loss": 2.0}, step=s)
+        t2.finish()
+
+        steps = self._steps(data_dir, "p", t1.run_id)
+        assert steps == list(range(70)), (
+            f"动态截断应清掉 30..49 旧点再重写: {steps[:5]}...{steps[-5:]}"
+        )
+        assert self._marker(data_dir, "p", t1.run_id) == [30], "marker 应落精确重启步 30"
+
+    def test_file_mode_gap_continue_keeps_old_data(self, tmp_path):
+        """file 模式:间隙续写(60 > last 49)零删除,marker 落 last+1=50。"""
+        data_dir = str(tmp_path / "data")
+        t1 = Tracker(project="p", name="gap1", storage="file", data_dir=data_dir,
+                     resume="auto", auto_collect=False)
+        for s in range(50):
+            t1.log({"loss": 1.0}, step=s)
+        t1.finish()
+
+        t2 = Tracker(project="p", name="gap1", storage="file", data_dir=data_dir,
+                     resume="auto", auto_collect=False)
+        for s in range(60, 80):
+            t2.log({"loss": 1.0}, step=s)
+        t2.finish()
+
+        steps = self._steps(data_dir, "p", t1.run_id)
+        assert steps == list(range(50)) + list(range(60, 80)), "间隙续写不应删任何旧数据"
+        assert self._marker(data_dir, "p", t1.run_id) == [50], "marker 应落 last+1=50"
