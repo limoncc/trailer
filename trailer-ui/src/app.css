@@ -603,6 +603,25 @@
   }
 }
 
+/* ─── Run 标签 chip:颜色 = inline style 注入的 --tag-h(tag 名 hash) ───
+    底色半透明叠加当前主题背景 → 明暗 16 主题自适应;文字色按明暗切换深浅。 */
+.tag-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem 0.5rem;
+  border-radius: 9999px;
+  font-size: 10px;
+  line-height: 1.4;
+  font-weight: 500;
+  white-space: nowrap;
+  background: hsl(var(--tag-h, 210) 80% 45% / 0.13);
+  color: hsl(var(--tag-h, 210) 75% 32%);
+}
+.dark .tag-chip {
+  background: hsl(var(--tag-h, 210) 70% 55% / 0.2);
+  color: hsl(var(--tag-h, 210) 80% 74%);
+}
+
 @layer base {
   * {
     @apply border-border;

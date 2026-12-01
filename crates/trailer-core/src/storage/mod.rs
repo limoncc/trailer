@@ -44,6 +44,17 @@ pub trait Storage: Send + Sync {
     async fn count_runs(&self, filter: &RunFilter) -> StorageResult<u64>;
     async fn get_run(&self, run_id: &str) -> StorageResult<Option<RunMeta>>;
     async fn heartbeat(&self, run_id: &str, ts: f64) -> StorageResult<()>;
+    /// 设置 run 的标签(**全量替换**语义,空切片 = 清除)。
+    /// 走专用 UPDATE 而非 upsert_run——SQL 后端 upsert 冲突时只更新 state/heartbeat_at,
+    /// 且 SDK resume 重跑 create_run 恒传 tags:None,扩展 DO UPDATE 会静默抹掉已设标签。
+    /// run 不存在按成功处理(幂等,仿 [`Storage::delete_danmaku`];存在性校验在 API 层)。
+    async fn set_run_tags(&self, run_id: &str, tags: &[String]) -> StorageResult<()>;
+    /// 标签聚合:(tag, count)。project/owner 可选过滤;count 降序、同名升序。
+    async fn list_tags(
+        &self,
+        project: Option<&str>,
+        owner_id: Option<i64>,
+    ) -> StorageResult<Vec<(String, u64)>>;
     async fn delete_run(&self, run_id: &str) -> StorageResult<()>;
 
     // ── Project Ownership ──

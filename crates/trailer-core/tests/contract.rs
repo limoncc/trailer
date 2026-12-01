@@ -1035,6 +1035,181 @@ async fn run_contract_tests(store: Arc<dyn Storage>) {
         .expect("list by missing sweep");
     assert!(missing.is_empty(), "unknown sweep_id should return empty");
 
+    // 3c. tags 写入/过滤/聚合(三后端同契约)
+    // upsert 一条带 owner 的 run(list_tags owner 过滤用)
+    let tag_run = RunMeta {
+        run_id: "test-tag-1".into(),
+        project: "test".into(),
+        group_name: None,
+        name: Some("tagged run".into()),
+        state: "running".into(),
+        config: serde_json::json!({}),
+        env: serde_json::json!({}),
+        git_commit: None,
+        sweep_id: None,
+        created_at: 4000.0,
+        heartbeat_at: None,
+        tags: None,
+        owner_id: Some(7),
+    };
+    store.upsert_run(&tag_run).await.expect("upsert tag run");
+
+    // set_run_tags 往返
+    store
+        .set_run_tags("test-tag-1", &["baseline".into(), "paper".into()])
+        .await
+        .expect("set_run_tags");
+    let got = store
+        .get_run("test-tag-1")
+        .await
+        .expect("get_run")
+        .expect("tag run exists");
+    assert_eq!(
+        got.tags.as_deref(),
+        Some(&["baseline".to_string(), "paper".to_string()][..]),
+        "tags roundtrip"
+    );
+
+    // 全量替换语义(覆盖旧值)
+    store
+        .set_run_tags("test-tag-1", &["baseline".into()])
+        .await
+        .expect("overwrite tags");
+    let got = store
+        .get_run("test-tag-1")
+        .await
+        .expect("get_run")
+        .expect("tag run exists");
+    assert_eq!(got.tags.as_deref(), Some(&["baseline".to_string()][..]));
+
+    // 空数组 = 清除全部
+    store
+        .set_run_tags("test-tag-1", &[])
+        .await
+        .expect("clear tags");
+    let got = store
+        .get_run("test-tag-1")
+        .await
+        .expect("get_run")
+        .expect("tag run exists");
+    assert!(
+        got.tags.as_ref().map_or(true, |t| t.is_empty()),
+        "tags should be empty after clearing"
+    );
+
+    // 未知 run 静默 Ok(幂等,仿 delete_danmaku)
+    store
+        .set_run_tags("no-such-run", &["x".into()])
+        .await
+        .expect("unknown run is a no-op");
+
+    // 给既有 run 打 tags 供过滤断言
+    store
+        .set_run_tags("test-run-1", &["baseline".into(), "extra".into()])
+        .await
+        .expect("tags for test-run-1");
+
+    // RunFilter.tags 单 tag 命中
+    let hit = store
+        .list_runs(&RunFilter {
+            tags: Some(vec!["extra".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("list by tag");
+    assert_eq!(hit.len(), 1, "single tag filter should hit one run");
+    assert_eq!(hit[0].run_id, "test-run-1");
+
+    // 多 tag AND(须同时含 baseline + extra)
+    let both = store
+        .list_runs(&RunFilter {
+            tags: Some(vec!["baseline".into(), "extra".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("list by two tags");
+    assert_eq!(both.len(), 1, "AND semantics should require all tags");
+    assert_eq!(both[0].run_id, "test-run-1");
+
+    // baseline 此刻只命中 test-run-1(test-sweep-1 的 tags 在 list_tags 段才打)
+    let base = store
+        .list_runs(&RunFilter {
+            tags: Some(vec!["baseline".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("list by baseline");
+    assert_eq!(base.len(), 1, "only test-run-1 carries baseline now");
+
+    // 无匹配
+    let none = store
+        .list_runs(&RunFilter {
+            tags: Some(vec!["nope".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("list by unknown tag");
+    assert!(none.is_empty(), "unknown tag should return empty");
+
+    // count_runs 与 list_runs 同步
+    let n = store
+        .count_runs(&RunFilter {
+            tags: Some(vec!["baseline".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("count by tag");
+    assert_eq!(n, 1, "count_runs should honor tags filter");
+
+    // 与其他过滤条件组合
+    let combo = store
+        .list_runs(&RunFilter {
+            project: Some("test".into()),
+            tags: Some(vec!["baseline".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("list by project+tag");
+    assert_eq!(combo.len(), 1);
+
+    // list_tags 聚合(project 过滤;count 降序)
+    store
+        .set_run_tags("test-sweep-1", &["baseline".into(), "extra".into()])
+        .await
+        .expect("tags for test-sweep-1");
+    let tags = store
+        .list_tags(Some("test"), None)
+        .await
+        .expect("list_tags");
+    assert_eq!(
+        tags,
+        vec![("baseline".to_string(), 2), ("extra".to_string(), 2)],
+        "aggregate counts, desc by count then asc by name (tie → name asc)"
+    );
+
+    // list_tags owner 过滤:owner=7 的 test-tag-1 tags 已清空 → 空
+    let mine = store
+        .list_tags(Some("test"), Some(7))
+        .await
+        .expect("list_tags by owner");
+    assert!(mine.is_empty(), "owner=7 run has no tags after clearing");
+
+    // 恢复 owner=7 的 tag 验证 owner 过滤命中
+    store
+        .set_run_tags("test-tag-1", &["mine".into()])
+        .await
+        .expect("owner tag");
+    let mine = store
+        .list_tags(Some("test"), Some(7))
+        .await
+        .expect("list_tags by owner");
+    assert_eq!(mine, vec![("mine".to_string(), 1)]);
+    let other = store
+        .list_tags(Some("test"), Some(8))
+        .await
+        .expect("list_tags by other owner");
+    assert!(other.is_empty(), "owner=8 should not see owner=7 tags");
+
     // 4. get_max_step
     let max = store
         .get_max_step("test-run-1")
@@ -1538,13 +1713,7 @@ async fn run_contract_tests(store: Arc<dyn Storage>) {
 
     // update
     store
-        .update_explore(
-            &eid,
-            "scaling v2",
-            "desc2",
-            "[\"r1\",\"r2\"]",
-            "{}",
-        )
+        .update_explore(&eid, "scaling v2", "desc2", "[\"r1\",\"r2\"]", "{}")
         .await
         .expect("update explore");
     let got = store
@@ -2041,16 +2210,10 @@ async fn contract_truncate_after_step(store: Arc<dyn Storage>) {
         .expect("query figures");
     assert_eq!(f.len(), 1, "figure 60 应删");
     assert_eq!(f[0].step, 10);
-    let tm = store
-        .query_tables("rt1", None)
-        .await
-        .expect("query tables");
+    let tm = store.query_tables("rt1", None).await.expect("query tables");
     assert_eq!(tm.len(), 1, "table 60 应删");
     assert_eq!(tm[0].step, 10);
-    let md = store
-        .query_media("rt1", None)
-        .await
-        .expect("query media");
+    let md = store.query_media("rt1", None).await.expect("query media");
     assert_eq!(md.len(), 1, "media 60 应删");
     assert_eq!(md[0].step, 10);
 
@@ -2090,7 +2253,10 @@ async fn contract_truncate_after_step(store: Arc<dyn Storage>) {
         "best 不应是已删的 step84 值, got {:?}",
         score.best
     );
-    assert_eq!(score.last.as_ref().map(|v| (v * 1000.0).round() as i64), Some(50));
+    assert_eq!(
+        score.last.as_ref().map(|v| (v * 1000.0).round() as i64),
+        Some(50)
+    );
 }
 
 /// metrics 全部被删光(keep_step < 最小 step)时,run_summary 应被清空而不是留陈旧行。

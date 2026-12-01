@@ -799,7 +799,12 @@ impl Storage for PgStorage {
         .bind(&run.sweep_id)
         .bind(run.created_at)
         .bind(run.heartbeat_at)
-        .bind(serde_json::to_value(&run.tags).unwrap_or(serde_json::Value::Null))
+        // None → SQL NULL(Value::Null 会被绑定成 jsonb 'null' 标量,坑 SRF 元素展开)
+        .bind(
+            run.tags
+                .as_ref()
+                .map(|t| serde_json::to_value(t).unwrap_or(serde_json::Value::Array(vec![]))),
+        )
         .bind(run.owner_id)
         .execute(&mut *tx)
         .await?;
@@ -809,30 +814,47 @@ impl Storage for PgStorage {
     }
 
     async fn list_runs(&self, filter: &RunFilter) -> StorageResult<Vec<RunMeta>> {
-        let rows = sqlx::query(
+        // tags 过滤动态追加 EXISTS 子句(PG 编号占位符按 bind 序对应,与出现顺序无关)
+        let mut sql = String::from(
             "SELECT run_id, project, group_name, name, state, config, env,
                     git_commit, sweep_id, created_at, heartbeat_at, tags, owner_id
              FROM runs
              WHERE ($1::text IS NULL OR project = $1)
                AND ($2::text IS NULL OR state = $2)
                AND ($3::bigint IS NULL OR runs.owner_id = $3)
-               AND ($4::text IS NULL OR sweep_id = $4)
-             ORDER BY created_at DESC LIMIT $5 OFFSET $6",
-        )
-        .bind(&filter.project)
-        .bind(&filter.state)
-        .bind(filter.owner_id)
-        .bind(&filter.sweep_id)
-        .bind(filter.limit.unwrap_or(100))
-        .bind(filter.offset.unwrap_or(0))
-        .fetch_all(&self.pool)
-        .await?;
+               AND ($4::text IS NULL OR sweep_id = $4)",
+        );
+        let tags_n = filter.tags.as_ref().map_or(0, |t| t.len());
+        for i in 0..tags_n {
+            // CASE 防御:存量库可能存有 jsonb null 标量(Value::Null 经 sqlx 绑定成
+            // jsonb 'null' 而非 SQL NULL),jsonb_array_elements_text 遇标量直接报错
+            sql.push_str(&format!(
+                "\n               AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(runs.tags) = 'array' THEN runs.tags END) je WHERE je.value = ${})",
+                7 + i
+            ));
+        }
+        sql.push_str("\n             ORDER BY created_at DESC LIMIT $5 OFFSET $6");
+        let mut q = sqlx::query(&sql)
+            .bind(&filter.project)
+            .bind(&filter.state)
+            .bind(filter.owner_id)
+            .bind(&filter.sweep_id)
+            .bind(filter.limit.unwrap_or(100))
+            .bind(filter.offset.unwrap_or(0));
+        if let Some(ref tags) = filter.tags {
+            for t in tags {
+                q = q.bind(t);
+            }
+        }
+        let rows = q.fetch_all(&self.pool).await?;
 
         Ok(rows
             .iter()
             .map(|r| {
-                let tags_val: serde_json::Value = r.get("tags");
-                let tags: Option<Vec<String>> = serde_json::from_value(tags_val).ok();
+                // tags 可为 SQL NULL(upsert None)→ Option<Value> 解码
+                let tags: Option<Vec<String>> = r
+                    .get::<Option<serde_json::Value>, _>("tags")
+                    .and_then(|v| serde_json::from_value(v).ok());
                 RunMeta {
                     run_id: r.get("run_id"),
                     project: r.get("project"),
@@ -853,19 +875,32 @@ impl Storage for PgStorage {
     }
 
     async fn count_runs(&self, filter: &RunFilter) -> StorageResult<u64> {
-        let row = sqlx::query(
+        let mut sql = String::from(
             "SELECT COUNT(*) FROM runs
              WHERE ($1::text IS NULL OR project = $1)
                AND ($2::text IS NULL OR state = $2)
                AND ($3::bigint IS NULL OR runs.owner_id = $3)
                AND ($4::text IS NULL OR sweep_id = $4)",
-        )
-        .bind(&filter.project)
-        .bind(&filter.state)
-        .bind(filter.owner_id)
-        .bind(&filter.sweep_id)
-        .fetch_one(&self.pool)
-        .await?;
+        );
+        let tags_n = filter.tags.as_ref().map_or(0, |t| t.len());
+        for i in 0..tags_n {
+            // CASE 防御同 list_runs:jsonb null 标量会让 SRF 报错
+            sql.push_str(&format!(
+                "\n               AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(runs.tags) = 'array' THEN runs.tags END) je WHERE je.value = ${})",
+                5 + i
+            ));
+        }
+        let mut q = sqlx::query(&sql)
+            .bind(&filter.project)
+            .bind(&filter.state)
+            .bind(filter.owner_id)
+            .bind(&filter.sweep_id);
+        if let Some(ref tags) = filter.tags {
+            for t in tags {
+                q = q.bind(t);
+            }
+        }
+        let row = q.fetch_one(&self.pool).await?;
         Ok(row.get::<i64, _>("count") as u64)
     }
 
@@ -879,8 +914,10 @@ impl Storage for PgStorage {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|r| {
-            let tags_val: serde_json::Value = r.get("tags");
-            let tags: Option<Vec<String>> = serde_json::from_value(tags_val).ok();
+            // tags 可为 SQL NULL(upsert None)→ Option<Value> 解码
+            let tags: Option<Vec<String>> = r
+                .get::<Option<serde_json::Value>, _>("tags")
+                .and_then(|v| serde_json::from_value(v).ok());
             RunMeta {
                 run_id: r.get("run_id"),
                 project: r.get("project"),
@@ -910,6 +947,39 @@ impl Storage for PgStorage {
             return Err(StorageError::NotFound(run_id.into()));
         }
         Ok(())
+    }
+
+    async fn set_run_tags(&self, run_id: &str, tags: &[String]) -> StorageResult<()> {
+        sqlx::query("UPDATE runs SET tags = $1 WHERE run_id = $2")
+            .bind(serde_json::to_value(tags).unwrap_or(serde_json::Value::Array(vec![])))
+            .bind(run_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn list_tags(
+        &self,
+        project: Option<&str>,
+        owner_id: Option<i64>,
+    ) -> StorageResult<Vec<(String, u64)>> {
+        // CASE 防御同 list_runs(jsonb null 标量);SQL NULL → SRF 空集
+        let rows = sqlx::query(
+            "SELECT je.value AS tag, COUNT(*) AS cnt
+             FROM runs, jsonb_array_elements_text(CASE WHEN jsonb_typeof(runs.tags) = 'array' THEN runs.tags END) AS je
+             WHERE ($1::text IS NULL OR project = $1)
+               AND ($2::bigint IS NULL OR runs.owner_id = $2)
+             GROUP BY je.value
+             ORDER BY cnt DESC, tag ASC",
+        )
+        .bind(project)
+        .bind(owner_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| (r.get::<String, _>("tag"), r.get::<i64, _>("cnt") as u64))
+            .collect())
     }
 
     async fn upsert_summary(&self, summaries: &[SummaryRow]) -> StorageResult<()> {
