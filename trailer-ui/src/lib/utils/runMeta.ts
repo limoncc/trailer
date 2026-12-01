@@ -14,6 +14,8 @@ export interface RunMetaInfo {
   } | null;
   created_at?: number;
   heartbeat_at?: number | null;
+  /** 运行标签(单 run 详情端点下发;旧 server 无 → undefined) */
+  tags?: string[] | null;
 }
 
 /** 拉 run 元信息:优先单 run 详情端点(走 require_run_read,支持匿名 share token——

@@ -9,18 +9,39 @@ export interface ColumnConfig {
 }
 
 const DEFAULTS: ColumnConfig = {
-  visible: ['name', 'state', 'created_at'],
-  order: ['name', 'state', 'created_at'],
-  widths: { name: 200, state: 100, created_at: 180 },
+  visible: ['name', 'tags', 'state', 'created_at'],
+  order: ['name', 'tags', 'state', 'created_at'],
+  widths: { name: 200, tags: 160, state: 100, created_at: 180 },
 };
+
+/** 旧配置缺新默认列时合并进 DEFAULTS(新列插在 name 之后,否则老 localStorage
+ *  配置原样返回、新列永远不可见)。已有配置不重排、不改宽。 */
+export function mergeWithDefaults(parsed: Partial<ColumnConfig>): ColumnConfig {
+  let order = [...(parsed.order ?? [])];
+  let visible = [...(parsed.visible ?? [])];
+  for (const col of DEFAULTS.order) {
+    if (order.includes(col)) continue;
+    const nameIdx = order.indexOf('name');
+    if (nameIdx === -1) {
+      order.push(col);
+    } else {
+      order.splice(nameIdx + 1, 0, col);
+    }
+    visible.push(col);
+  }
+  if (order.length === 0) order = [...DEFAULTS.order];
+  if (visible.length === 0) visible = [...DEFAULTS.visible];
+  const widths = { ...DEFAULTS.widths, ...parsed.widths };
+  return { visible, order, widths };
+}
 
 export function loadColumnConfig(key: string): ColumnConfig {
   try {
     const raw = localStorage.getItem(`${STORAGE_PREFIX}-${key}`);
-    if (!raw) return { ...DEFAULTS };
-    return JSON.parse(raw) as ColumnConfig;
+    if (!raw) return { ...DEFAULTS, widths: { ...DEFAULTS.widths } };
+    return mergeWithDefaults(JSON.parse(raw) as Partial<ColumnConfig>);
   } catch {
-    return { ...DEFAULTS };
+    return { ...DEFAULTS, widths: { ...DEFAULTS.widths } };
   }
 }
 
