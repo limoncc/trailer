@@ -14,8 +14,10 @@
   import LandscapeExplorer from '$lib/charts/landscape/LandscapeExplorer.svelte';
   import Card from '$lib/components/ui/Card.svelte';
   import MetricPicker from '$lib/components/MetricPicker.svelte';
-  import BoardsPanel from '$lib/components/boards/BoardsPanel.svelte';
+  import { Pencil } from 'lucide-svelte';  import BoardsPanel from '$lib/components/boards/BoardsPanel.svelte';
+  import TagInput from '$lib/components/TagInput.svelte';
   import { fetchRunMeta, type GpuInfo } from '$lib/utils/runMeta';
+  import { tagChipStyle } from '$lib/utils/tagColor';
   import { isShareView } from '$lib/utils/shareView';
   import type { MetricRef } from '$lib/utils/explore';
   import type { RunInfo } from '$lib/utils/dashboard';
@@ -30,6 +32,10 @@
   let runId = $state('');
   let runState = $state('');
   let runConfig = $state<Record<string, unknown> | null>(null);
+  // 运行标签(头部 chips + 编辑弹窗;share 只读视图展示但不可编辑)
+  let runTags = $state<string[]>([]);
+  let tagSuggestions = $state<string[]>([]);
+  let tagsModal = $state(false);
   // 信息卡(Boards)所需的 run 元信息:起点/终点/超参/卡数
   let runInfo = $state<RunInfo>({ config: null });
   // run env.hardware(SDK 注册时上报):context(system/nvidia/gpu0) → GPU 型号名
@@ -130,6 +136,31 @@
     resuming = false;
   }
 
+  /** 标签编辑弹窗:拉项目标签聚合做建议(旧 server 无端点时静默为空)。 */
+  async function openTagsModal() {
+    try {
+      const resp = await fetch('/api/v1/tags');
+      if (resp.ok) {
+        const items = (await resp.json()) as Array<{ tag: string; count: number }>;
+        tagSuggestions = items.map((t) => t.tag).filter((t) => !runTags.includes(t));
+      }
+    } catch {}
+    tagsModal = true;
+  }
+
+  /** 保存标签(全量替换;POST /runs/{id}/tags,服务端归一化兜底)。 */
+  async function saveRunTags(tags: string[]) {
+    try {
+      const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/tags`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tags }),
+      });
+      if (resp.ok) runTags = tags;
+    } catch {}
+    tagsModal = false;
+  }
+
   function metricId(m: MetricGroup): string {
     return m.context ? `${m.key}[${m.context}]` : m.key;
   }
@@ -223,6 +254,7 @@
       if (meta) {
         runState = meta.state ?? '';
         runConfig = meta.config || null;
+        runTags = meta.tags ?? [];
         runInfo = {
           createdAt: meta.created_at,
           heartbeatAt: meta.heartbeat_at ?? undefined,
@@ -336,7 +368,13 @@
   <div class="flex items-center gap-3 mb-4 shrink-0">
     <a href="/" class="text-sm text-muted-foreground hover:text-foreground">← Back</a>
     <h1 class="text-xl font-bold font-mono">{runId || 'Loading...'}</h1>
+    {#each runTags as tag (tag)}
+      <span class="tag-chip" style={tagChipStyle(tag)}>{tag}</span>
+    {/each}
     {#if !shareView}
+      <button type="button" onclick={openTagsModal} title="Edit tags" class="p-1 text-muted-foreground hover:text-foreground hover:bg-accent rounded transition-colors">
+        <Pencil class="size-3.5" />
+      </button>
       <button type="button" onclick={createShare} class="px-3 py-1 text-xs border border-border rounded-md hover:bg-accent">Share
       </button>
       {#if runState && runState !== 'running'}
@@ -372,6 +410,19 @@
         <input readonly value={shareUrl} class="flex-1 px-2 py-1.5 text-xs font-mono bg-muted border border-border rounded-md" />
         <button type="button" onclick={copyShare} class="px-3 py-1.5 text-xs bg-primary text-primary-foreground rounded-md shrink-0">{copyBtnText}</button>
       </div>
+    </div>
+  {/if}
+
+  {#if tagsModal}
+    <div class="fixed inset-0 bg-black/30 z-40" role="presentation" onclick={(e) => { if (e.target === e.currentTarget) tagsModal = false; }} onkeydown={(e) => { if (e.key === 'Escape') tagsModal = false; }}></div>
+    <div class="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 bg-card border border-border rounded-xl shadow-xl p-5 w-96">
+      <h3 class="text-sm font-semibold mb-3">Edit Tags</h3>
+      <TagInput
+        value={runTags}
+        suggestions={tagSuggestions}
+        onSave={saveRunTags}
+        onCancel={() => (tagsModal = false)}
+      />
     </div>
   {/if}
 

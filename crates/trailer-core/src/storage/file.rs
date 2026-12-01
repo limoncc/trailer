@@ -190,6 +190,13 @@ impl Storage for FileStorage {
         if let Some(ref sweep_id) = filter.sweep_id {
             runs.retain(|r| r.sweep_id.as_deref() == Some(sweep_id));
         }
+        // tags 过滤:AND 语义(run 须包含全部列出标签)
+        if let Some(ref tags) = filter.tags {
+            runs.retain(|r| {
+                tags.iter()
+                    .all(|t| r.tags.as_ref().is_some_and(|ts| ts.contains(t)))
+            });
+        }
         runs.sort_by(|a, b| {
             b.created_at
                 .partial_cmp(&a.created_at)
@@ -223,6 +230,13 @@ impl Storage for FileStorage {
         if let Some(ref sweep_id) = filter.sweep_id {
             runs.retain(|r| r.sweep_id.as_deref() == Some(sweep_id));
         }
+        // tags 过滤:AND 语义(与 list_runs 一致)
+        if let Some(ref tags) = filter.tags {
+            runs.retain(|r| {
+                tags.iter()
+                    .all(|t| r.tags.as_ref().is_some_and(|ts| ts.contains(t)))
+            });
+        }
         Ok(runs.len() as u64)
     }
 
@@ -245,6 +259,47 @@ impl Storage for FileStorage {
             }
         }
         Err(StorageError::NotFound(run_id.into()))
+    }
+
+    async fn set_run_tags(&self, run_id: &str, tags: &[String]) -> StorageResult<()> {
+        for meta in self.scan_runs().await? {
+            if meta.run_id == run_id {
+                let mut updated = meta;
+                updated.tags = Some(tags.to_vec());
+                return self.upsert_run(&updated).await;
+            }
+        }
+        Ok(()) // run 不存在:幂等 no-op(与 SQL 后端语义一致)
+    }
+
+    async fn list_tags(
+        &self,
+        project: Option<&str>,
+        owner_id: Option<i64>,
+    ) -> StorageResult<Vec<(String, u64)>> {
+        use std::collections::HashMap;
+        let runs = self.scan_runs().await?;
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        for r in runs {
+            if let Some(p) = project {
+                if r.project != *p {
+                    continue;
+                }
+            }
+            if let Some(o) = owner_id {
+                if r.owner_id != Some(o) {
+                    continue;
+                }
+            }
+            if let Some(tags) = &r.tags {
+                for t in tags {
+                    *counts.entry(t.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut out: Vec<(String, u64)> = counts.into_iter().collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(out)
     }
 
     async fn delete_run(&self, run_id: &str) -> StorageResult<()> {
@@ -413,10 +468,8 @@ impl Storage for FileStorage {
                     .read_json::<Vec<MetricRow>>(&path)
                     .await?
                     .unwrap_or_default();
-                let kept: Vec<MetricRow> = rows
-                    .into_iter()
-                    .filter(|r| r.step <= keep_step)
-                    .collect();
+                let kept: Vec<MetricRow> =
+                    rows.into_iter().filter(|r| r.step <= keep_step).collect();
                 all_metrics.extend(kept.iter().cloned());
                 self.write_json(&path, &kept).await?;
             }
@@ -454,8 +507,7 @@ impl Storage for FileStorage {
                     .read_json::<Vec<TextRow>>(&path)
                     .await?
                     .unwrap_or_default();
-                let kept: Vec<TextRow> =
-                    rows.into_iter().filter(|r| r.step <= keep_step).collect();
+                let kept: Vec<TextRow> = rows.into_iter().filter(|r| r.step <= keep_step).collect();
                 self.write_json(&path, &kept).await?;
             }
         }
@@ -475,7 +527,10 @@ impl Storage for FileStorage {
                 }
                 // 三种单行结构都含 step 字段,用 Value 通用提取
                 if let Some(v) = self.read_json::<serde_json::Value>(&path).await? {
-                    if v.get("step").and_then(|s| s.as_i64()).is_some_and(|s| s > keep_step) {
+                    if v.get("step")
+                        .and_then(|s| s.as_i64())
+                        .is_some_and(|s| s > keep_step)
+                    {
                         std::fs::remove_file(&path)?;
                     }
                 }

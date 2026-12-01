@@ -136,6 +136,11 @@ pub fn router() -> Router<AppState> {
             axum::routing::post(copy_run_handler),
         )
         .route("/api/v1/runs/{id}/resume", axum::routing::post(resume_run))
+        .route(
+            "/api/v1/runs/{id}/tags",
+            axum::routing::post(set_run_tags_handler),
+        )
+        .route("/api/v1/tags", axum::routing::get(list_tags_handler))
         .route("/api/v1/runs/{id}/last_step", axum::routing::get(last_step))
         .route(
             "/api/v1/runs/{id}/texts",
@@ -627,6 +632,8 @@ pub struct CreateRunRequest {
     pub created_at: Option<f64>,
     /// 运行环境元数据(SDK 注册时上报硬件信息,如 GPU 型号),默认空对象。
     pub env: Option<serde_json::Value>,
+    /// 建跑时打标签(归一化后落库)。
+    pub tags: Option<Vec<String>>,
 }
 
 pub async fn create_run(
@@ -648,6 +655,11 @@ pub async fn create_run(
             }
         }
     }
+    let tags = match body.tags.map(normalize_tags) {
+        Some(Ok(t)) => Some(t),
+        Some(Err(s)) => return s.into_response(),
+        None => None,
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -667,7 +679,7 @@ pub async fn create_run(
         sweep_id: body.sweep_id,
         created_at: body.created_at.unwrap_or(now),
         heartbeat_at: Some(body.created_at.unwrap_or(now)),
-        tags: None,
+        tags,
         owner_id: Some(user.id),
     };
     match state.store.upsert_run(&run).await {
@@ -697,6 +709,8 @@ pub struct ListRunsParams {
     pub name: Option<String>,
     pub expr: Option<String>,
     pub sweep_id: Option<String>,
+    /// 逗号分隔的标签(AND 语义,run 须含全部);`?tags=baseline,paper`
+    pub tags: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -734,6 +748,8 @@ pub struct RunListItem {
     pub env: serde_json::Value,
     pub summary: HashMap<String, serde_json::Value>,
     pub owner_id: Option<i64>,
+    /// 运行标签(全量;None = 未打标)
+    pub tags: Option<Vec<String>>,
 }
 
 /// 从 Authorization: Bearer header 解析用户(数据库 api_tokens,含过期检查);未登录返回 401。
@@ -869,6 +885,8 @@ pub async fn list_runs(
         },
         state: params.state,
         sweep_id: params.sweep_id.clone(),
+        // expr 在内存过滤(SQL 后端忽略该字段),此处透传占位
+        expr: params.expr.clone(),
         owner_id: if user.role == "admin" {
             None
         } else {
@@ -876,7 +894,12 @@ pub async fn list_runs(
         },
         limit: params.limit.or(Some(100)),
         offset: params.offset,
-        ..Default::default()
+        tags: params.tags.map(|t| {
+            t.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        }),
     };
 
     let expr_str = params.expr.clone();
@@ -946,6 +969,7 @@ pub async fn list_runs(
                         env: r.env.clone(),
                         summary,
                         owner_id: r.owner_id,
+                        tags: r.tags,
                     }
                 })
                 .collect();
@@ -1137,6 +1161,99 @@ pub async fn copy_run_handler(
             tracing::error!(?e, run_id = %run_id, "copy_run failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+// ─── Run tags(标签) ───
+
+/// 标签上限(超限 400):每 run ≤20 个,单个 ≤64 字节。
+const TAGS_MAX_PER_RUN: usize = 20;
+const TAGS_MAX_LEN: usize = 64;
+
+/// 标签归一化:trim、去空串、去重保序;超限返回 400。
+fn normalize_tags(raw: Vec<String>) -> Result<Vec<String>, StatusCode> {
+    let mut out: Vec<String> = Vec::with_capacity(raw.len());
+    for t in raw {
+        let t = t.trim().to_string();
+        if t.is_empty() {
+            continue;
+        }
+        if t.len() > TAGS_MAX_LEN {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    if out.len() > TAGS_MAX_PER_RUN {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+pub struct SetTagsRequest {
+    pub tags: Vec<String>,
+}
+
+/// POST /api/v1/runs/{id}/tags — 设置 run 的标签(**全量替换**,空数组 = 清除)。
+/// 鉴权同 archive/copy/resume(require_run_write);share token 只读不可写。
+pub async fn set_run_tags_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(run_id): Path<String>,
+    Json(body): Json<SetTagsRequest>,
+) -> impl IntoResponse {
+    if let Err(s) = require_run_write(&state, &run_id, &headers).await {
+        return s.into_response();
+    }
+    let tags = match normalize_tags(body.tags) {
+        Ok(t) => t,
+        Err(s) => return s.into_response(),
+    };
+    match state.store.set_run_tags(&run_id, &tags).await {
+        Ok(()) => Json(serde_json::json!({ "tags": tags })).into_response(),
+        Err(e) => {
+            tracing::error!(?e, run_id = %run_id, "set_run_tags failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ListTagsParams {
+    pub project: Option<String>,
+}
+
+/// GET /api/v1/tags?project=X — 标签聚合 `[{tag, count}]`(count 降序、同名升序)。
+/// 非 admin 强制 owner 过滤(只看到自己 run 的标签);供列表页筛选下拉。
+pub async fn list_tags_handler(
+    State(state): State<AppState>,
+    Query(params): Query<ListTagsParams>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let user = match authenticate(&state, &headers).await {
+        Ok(u) => u,
+        Err(s) => return s.into_response(),
+    };
+    let owner_id = if user.role == "admin" {
+        None
+    } else {
+        Some(user.id)
+    };
+    match state
+        .store
+        .list_tags(params.project.as_deref(), owner_id)
+        .await
+    {
+        Ok(tags) => {
+            let items: Vec<serde_json::Value> = tags
+                .into_iter()
+                .map(|(tag, count)| serde_json::json!({ "tag": tag, "count": count }))
+                .collect();
+            Json(items).into_response()
+        }
+        Err(e) => internal_error(e, "list_tags").into_response(),
     }
 }
 
@@ -3071,6 +3188,7 @@ mod tests {
                     config: None,
                     created_at: None,
                     env: None,
+                    tags: None,
                 })
                 .unwrap(),
             ))
@@ -3163,6 +3281,8 @@ mod tests {
             .route("/api/v1/runs/{id}/archive", post(archive_run_handler))
             .route("/api/v1/runs/{id}/copy", post(copy_run_handler))
             .route("/api/v1/runs/{id}/resume", post(resume_run))
+            .route("/api/v1/runs/{id}/tags", post(set_run_tags_handler))
+            .route("/api/v1/tags", get(list_tags_handler))
             .route("/api/v1/runs/{id}/stream", get(stream_events))
             .route("/api/v1/runs/{id}/histograms", get(list_histograms))
             .route(
@@ -3274,6 +3394,7 @@ mod tests {
                         config: None,
                         created_at: None,
                         env: None,
+                        tags: None,
                     })
                     .unwrap(),
                 ))
@@ -3322,6 +3443,7 @@ mod tests {
                     config: None,
                     created_at: None,
                     env: None,
+                    tags: None,
                 })
                 .unwrap(),
             ))
@@ -3427,6 +3549,7 @@ mod tests {
                     config: None,
                     created_at: None,
                     env: None,
+                    tags: None,
                 })
                 .unwrap(),
             ))
@@ -4640,6 +4763,7 @@ mod tests {
                     config: None,
                     created_at: None,
                     env: None,
+                    tags: None,
                 })
                 .unwrap(),
             ))
@@ -4708,6 +4832,7 @@ mod tests {
                     config: None,
                     created_at: None,
                     env: None,
+                    tags: None,
                 })
                 .unwrap(),
             ))
@@ -4777,6 +4902,7 @@ mod tests {
                     config: None,
                     created_at: None,
                     env: None,
+                    tags: None,
                 })
                 .unwrap(),
             ))
@@ -4804,6 +4930,7 @@ mod tests {
                     config: None,
                     created_at: None,
                     env: None,
+                    tags: None,
                 })
                 .unwrap(),
             ))
@@ -5240,5 +5367,301 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["name"], env!("CARGO_PKG_NAME"));
         assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    // ─── Run tags ───
+
+    /// POST /api/v1/runs/{id}/tags 的便捷封装,返回响应。
+    async fn post_tags(
+        app: &Router,
+        run_id: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> axum::response::Response {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/runs/{}/tags", run_id))
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {}", t));
+        }
+        app.clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn set_run_tags_updates_and_normalizes() {
+        let (app, store) = test_app_with_store().await;
+        let token = login_and_create_run(&app, "p_tags", "r_tags").await;
+
+        // trim / 去空 / 去重保序
+        let resp = post_tags(
+            &app,
+            "r_tags",
+            Some(&token),
+            r#"{"tags":["  a ", "", "b", "a"]}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "set tags should succeed");
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json["tags"],
+            serde_json::json!(["a", "b"]),
+            "normalize should trim/drop empty/dedupe"
+        );
+
+        let run = store.get_run("r_tags").await.unwrap().unwrap();
+        assert_eq!(
+            run.tags.as_deref(),
+            Some(&["a".to_string(), "b".to_string()][..]),
+            "normalized tags should persist"
+        );
+
+        // 空数组 = 清除
+        let resp = post_tags(&app, "r_tags", Some(&token), r#"{"tags":[]}"#).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let run = store.get_run("r_tags").await.unwrap().unwrap();
+        assert!(
+            run.tags.as_ref().map_or(true, |t| t.is_empty()),
+            "empty array clears tags"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_run_tags_requires_auth() {
+        let app = test_app().await;
+        login_and_create_run(&app, "p_tags_auth", "r_tags_auth").await;
+        let resp = post_tags(&app, "r_tags_auth", None, r#"{"tags":["x"]}"#).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn set_run_tags_forbidden_for_non_owner() {
+        let (app, _store) = test_app_with_store().await;
+        // admin 建 run → 项目 owner=admin
+        login_and_create_run(&app, "p_tags_403", "r_tags_403").await;
+        let other = register_and_login(&app, "tagger", "pw123456").await;
+        let resp = post_tags(&app, "r_tags_403", Some(&other), r#"{"tags":["x"]}"#).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn set_run_tags_rejects_limit_violations() {
+        let (app, store) = test_app_with_store().await;
+        let token = login_and_create_run(&app, "p_tags_limit", "r_tags_limit").await;
+
+        // 单个 tag 超 64 字节 → 400
+        let long = "x".repeat(65);
+        let body = serde_json::json!({ "tags": [long] }).to_string();
+        let resp = post_tags(&app, "r_tags_limit", Some(&token), &body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "tag too long");
+
+        // 超过 20 个 → 400
+        let many: Vec<String> = (0..21).map(|i| format!("t{}", i)).collect();
+        let body = serde_json::json!({ "tags": many }).to_string();
+        let resp = post_tags(&app, "r_tags_limit", Some(&token), &body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "too many tags");
+
+        // 失败请求不落库
+        let run = store.get_run("r_tags_limit").await.unwrap().unwrap();
+        assert!(run.tags.is_none(), "rejected request should not persist");
+    }
+
+    #[tokio::test]
+    async fn create_run_persists_normalized_tags() {
+        let (app, store) = test_app_with_store().await;
+        let token = login_and_create_run(&app, "p_tags_create", "unused").await;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/runs")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", token))
+            .body(Body::from(
+                r#"{"project":"p_tags_create","run_id":"r_tags_create","tags":[" B ", "B", "c"]}"#,
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let run = store.get_run("r_tags_create").await.unwrap().unwrap();
+        assert_eq!(
+            run.tags.as_deref(),
+            Some(&["B".to_string(), "c".to_string()][..]),
+            "create-run tags should be normalized (trim/dedupe)"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_runs_filters_by_tags_with_total() {
+        let app = test_app().await;
+        let token = login_and_create_run(&app, "p_tagfilter", "r_tag_a").await;
+        post_tags(
+            &app,
+            "r_tag_a",
+            Some(&token),
+            r#"{"tags":["baseline","paper"]}"#,
+        )
+        .await;
+        // 第二个 run 只有 baseline
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/runs")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", token))
+            .body(Body::from(
+                r#"{"project":"p_tagfilter","run_id":"r_tag_b","tags":["baseline"]}"#,
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        // 第三个 run 无 tags
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/runs")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", token))
+            .body(Body::from(
+                r#"{"project":"p_tagfilter","run_id":"r_tag_c"}"#,
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        // tags=baseline → 2 个;tags=baseline,paper(AND) → 1 个;列表项带 tags
+        for (query, expect) in [
+            ("tags=baseline", 2usize),
+            ("tags=baseline,paper", 1usize),
+            ("tags=nope", 0usize),
+        ] {
+            let req = Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/runs?project=p_tagfilter&{}", query))
+                .header("authorization", format!("Bearer {}", token))
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let total: u64 = resp
+                .headers()
+                .get("x-total-count")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(u64::MAX);
+            assert_eq!(total, expect as u64, "X-Total-Count for query {}", query);
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            let runs: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+            assert_eq!(runs.len(), expect, "items length for query {}", query);
+            if expect > 0 {
+                assert!(
+                    runs[0].get("tags").is_some(),
+                    "RunListItem should carry tags"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn list_tags_aggregates_and_owner_filters() {
+        let (app, _store) = test_app_with_store().await;
+        let admin = login_and_create_run(&app, "p_tagagg", "r_agg_a").await;
+        post_tags(
+            &app,
+            "r_agg_a",
+            Some(&admin),
+            r#"{"tags":["baseline","paper"]}"#,
+        )
+        .await;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/runs")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", admin))
+            .body(Body::from(
+                r#"{"project":"p_tagagg","run_id":"r_agg_b","tags":["baseline"]}"#,
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        // admin 看全量聚合
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/tags?project=p_tagagg")
+            .header("authorization", format!("Bearer {}", admin))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let tags: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            tags,
+            vec![
+                serde_json::json!({"tag": "baseline", "count": 2}),
+                serde_json::json!({"tag": "paper", "count": 1}),
+            ],
+            "aggregate desc by count"
+        );
+
+        // 非 admin 只看自己 run 的标签(owner 过滤) → 空
+        let other = register_and_login(&app, "tagviewer", "pw123456").await;
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/tags?project=p_tagagg")
+            .header("authorization", format!("Bearer {}", other))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let tags: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert!(tags.is_empty(), "non-admin should not see others' tags");
+
+        // 未登录 401
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/tags")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn resume_does_not_wipe_tags() {
+        let (app, store) = test_app_with_store().await;
+        let token = login_and_create_run(&app, "p_tags_resume", "r_tags_resume").await;
+        post_tags(
+            &app,
+            "r_tags_resume",
+            Some(&token),
+            r#"{"tags":["keepme"]}"#,
+        )
+        .await;
+
+        // resume(重跑 create_run 语义只更新 state/heartbeat,不得抹 tags)
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/runs/r_tags_resume/resume")
+            .header("authorization", format!("Bearer {}", token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let run = store.get_run("r_tags_resume").await.unwrap().unwrap();
+        assert_eq!(
+            run.tags.as_deref(),
+            Some(&["keepme".to_string()][..]),
+            "resume must not wipe tags(set_run_tags 与 upsert 分离的动机)"
+        );
     }
 }

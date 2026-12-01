@@ -2,10 +2,13 @@
   import { goto } from '$app/navigation';
   import Card from './ui/Card.svelte';
   import { loadColumnConfig, saveColumnConfig } from '$lib/utils/columnConfig';
-  import { EllipsisVertical, ClipboardCopy, Play, Archive, Trash2 } from 'lucide-svelte';
+  import { addTag, removeTag } from '$lib/utils/tags';
+  import { tagChipStyle } from '$lib/utils/tagColor';
+  import { EllipsisVertical, ClipboardCopy, Play, Archive, Trash2, Tags } from 'lucide-svelte';
   import { refreshInterval } from '$lib/refresh.svelte';
   import { getUser, getOwners } from '$lib/projectsStore.svelte';
   import PaginationBar from './PaginationBar.svelte';
+  import TagInput from './TagInput.svelte';
 
   interface RunItem {
     run_id: string;
@@ -15,12 +18,14 @@
     created_at: number;
     summary: Record<string, { last: number | null; best: number | null }>;
     owner_id?: number | null;
+    tags?: string[] | null;
   }
 
-  type ColumnKey = 'name' | 'state' | 'created_at';
+  type ColumnKey = 'name' | 'tags' | 'state' | 'created_at';
 
   const ALL_COLUMNS: { key: ColumnKey; label: string }[] = [
     { key: 'name', label: 'Name' },
+    { key: 'tags', label: 'Tags' },
     { key: 'state', label: 'State' },
     { key: 'created_at', label: 'Created' },
   ];
@@ -49,6 +54,12 @@
   let deleteTarget = $state<string | null>(null);
   let deleteConfirm = $state('');
   let batchDeleteTarget = $state<Set<string> | null>(null);
+  // ── Run 标签 ──
+  let tagFilter = $state<string | null>(null);
+  let availableTags = $state<{ tag: string; count: number }[]>([]);
+  let editTagsTarget = $state<string | null>(null);
+  let bulkTagOpen = $state(false);
+  let bulkTagInput = $state('');
 
   function token() { return localStorage.getItem('trailer_token') || ''; }
   function hdrs() { return { 'content-type': 'application/json', authorization: `Bearer ${token()}` }; }
@@ -112,6 +123,7 @@
     try {
       let url = `/api/v1/runs?project=${encodeURIComponent(project)}&limit=${perPage}&offset=${(page - 1) * perPage}`;
       if (stateFilter) { url += `&state=${encodeURIComponent(stateFilter)}`; }
+      if (tagFilter) { url += `&tags=${encodeURIComponent(tagFilter)}`; }
       if (searchQuery.trim()) {
         // If query looks like expr (contains operators), send as expr; otherwise name search
         const q = searchQuery.trim();
@@ -158,7 +170,57 @@
     loadRuns(true);
   }
 
-  $effect(() => { loadRuns(true); });
+  /** 项目下全量可选标签(GET /api/v1/tags;旧 server 无此端点时静默降级为空)。 */
+  async function loadTags() {
+    if (!project) return;
+    try {
+      const resp = await fetch(`/api/v1/tags?project=${encodeURIComponent(project)}`, { headers: hdrs() });
+      if (resp.ok) availableTags = await resp.json();
+      else availableTags = [];
+    } catch (_) { availableTags = []; }
+  }
+
+  function setTagFilter(t: string | null) {
+    tagFilter = t;
+    loadRuns(true);
+  }
+
+  async function saveTags(id: string, tags: string[]) {
+    const resp = await fetch(`/api/v1/runs/${id}/tags`, {
+      method: 'POST', headers: hdrs(), body: JSON.stringify({ tags }),
+    });
+    if (resp.ok) {
+      runs = runs.map(r => r.run_id === id ? { ...r, tags } : r);
+    }
+  }
+
+  function editTagsOf(id: string) {
+    editTagsTarget = id;
+    menuOpen = null;
+  }
+
+  /** 批量加/删标签:逐 run 读-改-写(与 Archive 同模式),本地乐观更新。 */
+  async function applyBulkTag(mode: 'add' | 'remove') {
+    const raw = bulkTagInput.split(',').map(s => s.trim()).filter(Boolean);
+    if (raw.length === 0) return;
+    const ids = [...selected];
+    const nextOf = (cur: string[] | null | undefined) => {
+      let next = cur ?? [];
+      for (const t of raw) next = mode === 'add' ? addTag(next, t) : removeTag(next, t);
+      return next;
+    };
+    await Promise.all(ids.map(id => {
+      const run = runs.find(r => r.run_id === id);
+      return fetch(`/api/v1/runs/${id}/tags`, {
+        method: 'POST', headers: hdrs(), body: JSON.stringify({ tags: nextOf(run?.tags) }),
+      });
+    }));
+    runs = runs.map(r => selected.has(r.run_id) ? { ...r, tags: nextOf(r.tags) } : r);
+    bulkTagOpen = false;
+    bulkTagInput = '';
+  }
+
+  $effect(() => { loadRuns(true); loadTags(); });
 
 
   $effect(() => {
@@ -265,10 +327,10 @@
     {#if loading}
       <div class="p-8 text-center text-muted-foreground text-sm">Loading...</div>
     {:else if runs.length === 0}
-      {#if stateFilter || searchQuery.trim()}
+      {#if stateFilter || tagFilter || searchQuery.trim()}
         <div class="p-8 text-center text-muted-foreground text-sm">
           <p>No runs matching your filter</p>
-          <button class="mt-2 text-xs underline hover:text-foreground" onclick={() => { stateFilter = null; searchQuery = ''; loadRuns(true); }}>Clear filters</button>
+          <button class="mt-2 text-xs underline hover:text-foreground" onclick={() => { stateFilter = null; tagFilter = null; searchQuery = ''; loadRuns(true); }}>Clear filters</button>
         </div>
       {:else}
         <div class="p-8 text-center text-muted-foreground">
@@ -294,6 +356,20 @@ tracker.finish()</code></pre>
           <option value="crashed">Crashed</option>
           <option value="archived">Archived</option>
         </select>
+
+        <!-- Tag filter dropdown(选项来自 GET /api/v1/tags;无标签时隐藏) -->
+        {#if availableTags.length > 0}
+          <select
+            value={tagFilter || ''}
+            onchange={(e) => setTagFilter((e.target as HTMLSelectElement).value || null)}
+            class="px-2.5 py-1 text-xs border border-border rounded-md bg-background shrink-0"
+          >
+            <option value="">All tags</option>
+            {#each availableTags as t (t.tag)}
+              <option value={t.tag}>{t.tag} ({t.count})</option>
+            {/each}
+          </select>
+        {/if}
 
         <!-- Columns -->
         <div class="relative">
@@ -329,6 +405,13 @@ tracker.finish()</code></pre>
           {/if}
           {#if canWrite}
             <button
+              class="px-3 py-1 text-xs border border-border rounded-md hover:bg-accent transition-colors shrink-0 inline-flex items-center gap-1"
+              onclick={() => { bulkTagOpen = true; bulkTagInput = ''; }}
+              title="Add or remove tags on selected runs"
+            >
+              <Tags class="size-3.5" /> Tag ({selected.size})
+            </button>
+            <button
               class="px-3 py-1 text-xs border border-border rounded-md hover:bg-accent transition-colors shrink-0"
               onclick={batchArchive}
             >
@@ -363,6 +446,9 @@ tracker.finish()</code></pre>
               {#if isColumnVisible('name')}
                 <th class="px-4 py-3 text-left font-medium cursor-pointer hover:text-foreground" onclick={() => toggleSort('name')}>Name {sortField === 'name' ? (sortDir === 'asc' ? '↑' : '↓') : ''}</th>
               {/if}
+              {#if isColumnVisible('tags')}
+                <th class="px-4 py-3 text-left font-medium">Tags</th>
+              {/if}
               {#if isColumnVisible('state')}
                 <th class="px-4 py-3 text-left font-medium cursor-pointer hover:text-foreground" onclick={() => toggleSort('state')}>State {sortField === 'state' ? '↑' : '↓'}</th>
               {/if}
@@ -385,6 +471,21 @@ tracker.finish()</code></pre>
                       <div class="font-medium">{run.name || run.run_id.slice(0, 12)}</div>
                       <div class="text-muted-foreground text-[10px]">{run.run_id}</div>
                     </button>
+                  </td>
+                {/if}
+                {#if isColumnVisible('tags')}
+                  <td class="px-4 py-3">
+                    <div class="flex flex-wrap gap-1 max-w-56">
+                      {#each run.tags ?? [] as tag (tag)}
+                        <button
+                          type="button"
+                          class="tag-chip hover:opacity-80"
+                          style={tagChipStyle(tag)}
+                          title="Filter by this tag"
+                          onclick={() => setTagFilter(tagFilter === tag ? null : tag)}
+                        >{tag}</button>
+                      {/each}
+                    </div>
                   </td>
                 {/if}
                 {#if isColumnVisible('state')}
@@ -427,6 +528,7 @@ tracker.finish()</code></pre>
                   {#if menuOpen === run.run_id}
                     <div style={menuStyle} class="w-36 bg-card border border-border rounded-lg shadow-xl z-50 py-1 text-xs">
                       {#if canWrite}
+                        <button type="button" onclick={() => editTagsOf(run.run_id)} class="w-full text-left px-3 py-1.5 hover:bg-accent"><Tags class="size-3.5 inline-block mr-1.5" /> Edit tags…</button>
                         <button type="button" onclick={() => copyRun(run.run_id, run.name || run.run_id)} class="w-full text-left px-3 py-1.5 hover:bg-accent"><ClipboardCopy class="size-3.5 inline-block mr-1.5" /> Copy</button>
                         {#if run.state !== 'running'}
                           <button type="button" onclick={() => resumeRun(run.run_id)} class="w-full text-left px-3 py-1.5 hover:bg-accent"><Play class="size-3.5 inline-block mr-1.5" /> Resume</button>
@@ -479,6 +581,41 @@ tracker.finish()</code></pre>
     <div class="flex gap-2 justify-end">
       <button type="button" onclick={() => batchDeleteTarget = null} class="px-3 py-1 text-xs border border-border rounded-md">Cancel</button>
       <button type="button" onclick={confirmBatchDelete} class="px-3 py-1 text-xs bg-destructive text-destructive-foreground rounded-md">Delete</button>
+    </div>
+  </div>
+{/if}
+
+{#if editTagsTarget}
+  {@const targetRun = runs.find(r => r.run_id === editTagsTarget)}
+  <div class="fixed inset-0 bg-black/30 z-40" role="presentation" onclick={(e) => { if (e.target === e.currentTarget) editTagsTarget = null; }} onkeydown={(e) => { if (e.key === 'Escape') editTagsTarget = null; }}></div>
+  <div class="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 bg-card border border-border rounded-xl shadow-xl p-5 w-96">
+    <h3 class="text-sm font-semibold mb-3">Edit Tags</h3>
+    <p class="text-xs text-muted-foreground mb-2 truncate font-mono">{editTagsTarget}</p>
+    <TagInput
+      value={targetRun?.tags ?? []}
+      suggestions={availableTags.map(t => t.tag)}
+      onSave={(tags) => { saveTags(editTagsTarget!, tags); editTagsTarget = null; }}
+      onCancel={() => (editTagsTarget = null)}
+    />
+  </div>
+{/if}
+
+{#if bulkTagOpen}
+  <div class="fixed inset-0 bg-black/30 z-40" role="presentation" onclick={(e) => { if (e.target === e.currentTarget) bulkTagOpen = false; }} onkeydown={(e) => { if (e.key === 'Escape') bulkTagOpen = false; }}></div>
+  <div class="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 bg-card border border-border rounded-xl shadow-xl p-6 w-96">
+    <h3 class="text-sm font-semibold mb-1">Tag Runs</h3>
+    <p class="text-xs text-muted-foreground mb-3">Applies to <strong>{selected.size}</strong> selected runs. Comma-separate multiple tags.</p>
+    <input
+      type="text"
+      placeholder="e.g. baseline, paper-v2"
+      bind:value={bulkTagInput}
+      class="w-full px-2 py-1.5 text-xs border border-border rounded-md bg-background mb-4"
+      maxlength={200}
+    />
+    <div class="flex gap-2 justify-end">
+      <button type="button" onclick={() => (bulkTagOpen = false)} class="px-3 py-1 text-xs border border-border rounded-md">Cancel</button>
+      <button type="button" disabled={!bulkTagInput.trim()} onclick={() => applyBulkTag('remove')} class="px-3 py-1 text-xs border border-border rounded-md hover:bg-accent disabled:opacity-30">Remove from selected</button>
+      <button type="button" disabled={!bulkTagInput.trim()} onclick={() => applyBulkTag('add')} class="px-3 py-1 text-xs bg-primary text-primary-foreground rounded-md disabled:opacity-30">Add to selected</button>
     </div>
   </div>
 {/if}

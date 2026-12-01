@@ -116,6 +116,30 @@ def _derive_run_id(project: str, name: str) -> str:
     return f"run_{digest}"
 
 
+# 标签上限(与服务端 normalize_tags 同规则):每 run ≤20 个,单个 ≤64 字符
+_TAGS_MAX_PER_RUN = 20
+_TAGS_MAX_LEN = 64
+
+
+def _normalize_tags(tags) -> list[str]:
+    """标签归一化:转字符串、trim、去空串、去重保序;超限抛 ValueError。
+
+    本地模式直写存储不经服务端,约束必须在 SDK 侧执行才能双路径一致。
+    """
+    out: list[str] = []
+    for t in tags or []:
+        s = str(t).strip()
+        if not s:
+            continue
+        if len(s) > _TAGS_MAX_LEN:
+            raise ValueError(f"tag too long (>{_TAGS_MAX_LEN} chars): {s[:20]}...")
+        if s not in out:
+            out.append(s)
+    if len(out) > _TAGS_MAX_PER_RUN:
+        raise ValueError(f"too many tags (>{_TAGS_MAX_PER_RUN})")
+    return out
+
+
 class Tracker:
     """Experiment tracker — zero-config, non-blocking.
 
@@ -145,6 +169,7 @@ class Tracker:
             resume: bool | str | None = None,
             auto_collect: bool = True,
         sweep_id: str | None = None,
+        tags: list[str] | None = None,
         config: dict | None = None,
         metric_directions: dict | None = None,
         host: str | None = None,
@@ -155,6 +180,8 @@ class Tracker:
         self._token = token or os.environ.get("TRAILER_TOKEN")
         self.project = project
         self.sweep_id = sweep_id
+        # 标签(归一化后随 create_run 落库;set_tags 可后改,不覆盖他人已设值语义见其 docstring)
+        self.tags = _normalize_tags(tags)
         self.config = dict(config or {})
         # 指标方向声明(如 {"accuracy": "max", "my_score": "max"}),
         # 合并进 config,由 SummaryTap 读取后按方向计算 best
@@ -248,11 +275,15 @@ class Tracker:
             name_str = name or self.run_id[:12]
             hardware_env = self._hardware_env()
             if self._mode == "local":
-                self._backend._rust.create_run(self.run_id, self.project, name_str, self.sweep_id, json.dumps(self.config), 1, json.dumps(hardware_env))
+                self._backend._rust.create_run(self.run_id, self.project, name_str, self.sweep_id, json.dumps(self.config), 1, json.dumps(hardware_env), json.dumps(self.tags) if self.tags else None)
             elif self._mode == "remote":
                 import urllib.request as _ur
-                body = json.dumps({"project": self.project, "name": name_str, "run_id": self.run_id, "sweep_id": self.sweep_id, "config": self.config, "env": hardware_env}).encode()
-                req = _ur.Request(f"{host.rstrip('/')}/api/v1/runs", data=body,
+                body = {"project": self.project, "name": name_str, "run_id": self.run_id, "sweep_id": self.sweep_id, "config": self.config, "env": hardware_env}
+                # 仅非空才带 tags(兼容旧 server;server 侧归一化兜底)
+                if self.tags:
+                    body["tags"] = self.tags
+                data = json.dumps(body).encode()
+                req = _ur.Request(f"{host.rstrip('/')}/api/v1/runs", data=data,
                     headers=self._auth_headers(), method="POST")
                 _ur.urlopen(req, timeout=5)
         except Exception:
@@ -1237,6 +1268,29 @@ class Tracker:
                     _ur.urlopen(req, timeout=5)
             except Exception:
                 pass  # 心跳失败不影响主流程
+
+    def set_tags(self, tags: list[str]) -> list[str]:
+        """设置本 run 的标签(**全量替换**语义,空列表 = 清除),返回归一化结果。
+
+        - 本地模式:PyO3 直写存储(专用 set_run_tags,不经 upsert——
+          SQL 后端 upsert 冲突不更新 tags,resume 重跑也不会借此清空)。
+        - 远程模式:POST /api/v1/runs/{id}/tags(服务端归一化兜底)。
+        对已结束的 run 同样生效;跨进程批量场景可用 QueryClient.set_tags。
+        """
+        normalized = _normalize_tags(tags)
+        if self._mode == "local":
+            self._backend._rust.set_run_tags(self.run_id, json.dumps(normalized))
+        elif self._mode == "remote":
+            import urllib.request as _ur
+            host = self._host or "http://127.0.0.1:5120"
+            body = json.dumps({"tags": normalized}).encode()
+            req = _ur.Request(
+                f"{host.rstrip('/')}/api/v1/runs/{self.run_id}/tags",
+                data=body, headers=self._auth_headers(), method="POST",
+            )
+            _ur.urlopen(req, timeout=5)
+        self.tags = normalized
+        return normalized
 
     def finish(self) -> None:
         """Shutdown: drain buffer → drain Rust channel → mark run finished.
