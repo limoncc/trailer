@@ -139,7 +139,7 @@ impl RustTracker {
     }
 
     /// Create a run entry in the runs table.
-    #[pyo3(signature = (run_id, project, name, sweep_id=None, config_json=None, owner_id=None, env_json=None))]
+    #[pyo3(signature = (run_id, project, name, sweep_id=None, config_json=None, owner_id=None, env_json=None, tags_json=None))]
     fn create_run(
         &self,
         run_id: String,
@@ -149,6 +149,7 @@ impl RustTracker {
         config_json: Option<String>,
         owner_id: Option<i64>,
         env_json: Option<String>,
+        tags_json: Option<String>,
     ) -> PyResult<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -160,6 +161,9 @@ impl RustTracker {
         let env = env_json
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(serde_json::json!({}));
+        let tags: Option<Vec<String>> = tags_json
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .filter(|t: &Vec<String>| !t.is_empty());
         let run = RunMeta {
             run_id,
             project,
@@ -172,11 +176,22 @@ impl RustTracker {
             sweep_id,
             created_at: now,
             heartbeat_at: Some(now),
-            tags: None,
+            tags,
             owner_id,
         };
         self._rt
             .block_on(self.store.upsert_run(&run))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// 设置 run 的标签(全量替换;tags_json 为 JSON 数组字符串,空数组 = 清除)。
+    /// 走存储层专用方法,不经 upsert_run——SQL 后端 upsert 冲突时不更新 tags,
+    /// 且 SDK resume 重跑 create_run 恒传 tags:None,不可借此清空。
+    fn set_run_tags(&self, run_id: String, tags_json: String) -> PyResult<()> {
+        let tags: Vec<String> = serde_json::from_str(&tags_json)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        self._rt
+            .block_on(self.store.set_run_tags(&run_id, &tags))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -310,9 +325,9 @@ impl RustTracker {
         if let Some(handle) = handle {
             // Python GC/主线程非 runtime worker,此处 block_on 安全;
             // writer 是纯消费者不调用 block_on,无死锁路径。
-            self._rt
-                .block_on(handle)
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("ingestion writer panicked: {e}")))?;
+            self._rt.block_on(handle).map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!("ingestion writer panicked: {e}"))
+            })?;
         }
         Ok(())
     }
