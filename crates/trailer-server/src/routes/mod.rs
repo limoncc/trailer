@@ -1308,10 +1308,13 @@ pub async fn resume_run(
 
     // 截断续训:删旧区间 + 清 SummaryTap 内存状态 + 清 LTTB 缓存
     if let Some(from_step) = body.and_then(|Json(b)| b.from_step) {
-        if from_step < 0 {
+        // -1 = 清空全部(DELETE step > -1),与本地 PyO3 truncate_run_after(keep=-1)
+        // 对齐:SDK resume="auto" 从 step 0 重跑时动态截断发 from_step = 0-1 = -1,
+        // 按 <0 拒绝会静默回落追加语义(旧点残留,远程/本地行为分叉)
+        if from_step < -1 {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "from_step must be >= 0"})),
+                Json(serde_json::json!({"error": "from_step must be >= -1"})),
             )
                 .into_response();
         }
@@ -3642,7 +3645,60 @@ mod tests {
         assert_eq!(run.state, "running");
     }
 
-    /// from_step 为负数 → 400 拒绝,不截断。
+    #[tokio::test]
+    async fn resume_from_step_minus_one_clears_all() {
+        // resume="auto" 从 step 0 重跑 → 动态截断发 from_step=-1(= 清空全部,
+        // 对齐本地 truncate_run_after(-1));此前按 <0 拒绝,400 静默回落追加
+        let (app, store) = test_app_with_store().await;
+        let token = login_and_create_run(&app, "p_trunc0", "r_trunc0").await;
+        let rows: Vec<trailer_core::domain::MetricRow> = (0..=70i64)
+            .map(|s| trailer_core::domain::MetricRow {
+                run_id: "r_trunc0".into(),
+                step: s,
+                wall_time: 1000.0 + s as f64,
+                key: "loss".into(),
+                context: String::new(),
+                value: 0.5,
+            })
+            .collect();
+        store.insert_metrics(&rows).await.unwrap();
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/runs/r_trunc0/resume")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", token))
+            .body(Body::from(r#"{"from_step": -1}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "from_step=-1 应全清成功");
+        let q = trailer_core::domain::MetricQuery {
+            run_id: Some("r_trunc0".into()),
+            ..Default::default()
+        };
+        assert!(
+            store.query_metrics(&q).await.unwrap().is_empty(),
+            "from_step=-1 应删掉全部 metrics"
+        );
+        assert_eq!(store.get_max_step("r_trunc0").await.unwrap(), None);
+
+        // < -1 仍拒绝
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/runs/r_trunc0/resume")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", token))
+            .body(Body::from(r#"{"from_step": -5}"#))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "from_step=-5 应 400"
+        );
+    }
+
+    /// from_step < -1 → 400 拒绝,不截断(-1 = 全清,见 resume_from_step_minus_one_clears_all)。
     #[tokio::test]
     async fn resume_negative_from_step_is_rejected() {
         let (app, store) = test_app_with_store().await;
@@ -3664,7 +3720,7 @@ mod tests {
             .uri("/api/v1/runs/r_neg/resume")
             .header("content-type", "application/json")
             .header("authorization", format!("Bearer {}", token))
-            .body(Body::from(r#"{"from_step": -1}"#))
+            .body(Body::from(r#"{"from_step": -5}"#))
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);

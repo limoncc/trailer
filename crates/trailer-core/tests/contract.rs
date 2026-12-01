@@ -2509,3 +2509,23 @@ async fn pg_metrics_upsert_same_step_last_write_wins() {
         .expect("failed to open PG");
     contract_metrics_upsert(store).await;
 }
+
+/// PG 的 truncate_after_step 契约(resume/动态截断的存储根基)。
+/// 之前只有 sqlite/file 入口——PG 实现零测试覆盖。两个 helper 合并进单个测试:
+/// 共享同一 PG 库的测试并行跑时 rt1/rt2 会互相干扰,也少一次 DROP/CREATE 循环
+/// (pg_type_typname_nsp_index 抖动随 PG 入口数量放大)。不做 DROP:迁移幂等。
+#[cfg(feature = "pg")]
+#[tokio::test]
+async fn pg_truncate_after_step_contract() {
+    let url = std::env::var("TRAILER_PG_URL")
+        .unwrap_or_else(|_| "postgres://trailer:trailer@127.0.0.1:5432/trailer_test".into());
+    let store = trailer_core::storage::new_pg_storage(&url)
+        .await
+        .expect("failed to open PG");
+    // 自清理:共享 PG 库上重跑时 rt1/rt2 残留行会叠加(histograms insert 非幂等)
+    for id in ["rt1", "rt2"] {
+        let _ = store.delete_run(id).await;
+    }
+    contract_truncate_after_step(store.clone()).await;
+    contract_truncate_clears_summary_when_empty(store).await;
+}
