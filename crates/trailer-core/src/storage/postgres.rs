@@ -451,7 +451,14 @@ impl Storage for PgStorage {
 
     async fn truncate_after_step(&self, run_id: &str, keep_step: i64) -> StorageResult<()> {
         // 1) 删除 6 张时序表中 step > keep_step 的行(与 delete_run 涉及的带 step 表一致)
-        for table in ["metrics", "histograms", "texts", "figures", "tables", "media"] {
+        for table in [
+            "metrics",
+            "histograms",
+            "texts",
+            "figures",
+            "tables",
+            "media",
+        ] {
             sqlx::query(&format!(
                 "DELETE FROM {table} WHERE run_id = $1 AND step > $2"
             ))
@@ -993,7 +1000,9 @@ impl Storage for PgStorage {
                     best_step = EXCLUDED.best_step,
                     min_val = EXCLUDED.min_val,
                     max_val = EXCLUDED.max_val,
-                    user_val = EXCLUDED.user_val"
+                    -- 与 sqlite 对齐:None 不覆盖(保留手工标注;truncate 重算/ingest
+                    -- SummaryTap 增量 upsert 均传 None,直接覆盖会冲掉手工值)
+                    user_val = COALESCE(EXCLUDED.user_val, run_summary.user_val)"
             )
             .bind(&s.run_id).bind(&s.key).bind(&s.context)
             .bind(s.last).bind(s.best).bind(s.best_step)
