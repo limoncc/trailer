@@ -83,6 +83,8 @@ pub struct RunFilter {
     pub offset: Option<i64>,
     /// None = 不过滤(admin/后台全量);Some(id) = 只看该用户自己拥有的 run。
     pub owner_id: Option<i64>,
+    /// Some(tags) = run 须包含**全部**列出标签(AND 语义);None/空 = 不过滤。
+    pub tags: Option<Vec<String>>,
 }
 
 /// Query parameters for fetching metrics.

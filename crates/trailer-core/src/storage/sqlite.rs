@@ -774,25 +774,37 @@ impl Storage for SqliteStorage {
     }
 
     async fn list_runs(&self, filter: &RunFilter) -> StorageResult<Vec<RunMeta>> {
-        let rows = sqlx::query(
+        // tags 过滤动态追加 EXISTS 子句(sqlite 编号占位符按 bind 序对应,与出现顺序无关)
+        let mut sql = String::from(
             "SELECT run_id, project, group_name, name, state, config, env,
                     git_commit, sweep_id, created_at, heartbeat_at, tags, owner_id
              FROM runs
              WHERE (?1 IS NULL OR project = ?1)
                AND (?2 IS NULL OR state = ?2)
                AND (?3 IS NULL OR runs.owner_id = ?3)
-               AND (?4 IS NULL OR sweep_id = ?4)
-             ORDER BY created_at DESC
-             LIMIT ?5 OFFSET ?6",
-        )
-        .bind(&filter.project)
-        .bind(&filter.state)
-        .bind(filter.owner_id)
-        .bind(&filter.sweep_id)
-        .bind(filter.limit.unwrap_or(100))
-        .bind(filter.offset.unwrap_or(0))
-        .fetch_all(&self.pool)
-        .await?;
+               AND (?4 IS NULL OR sweep_id = ?4)",
+        );
+        let tags_n = filter.tags.as_ref().map_or(0, |t| t.len());
+        for i in 0..tags_n {
+            sql.push_str(&format!(
+                "\n               AND EXISTS (SELECT 1 FROM json_each(runs.tags) je WHERE je.value = ?{})",
+                7 + i
+            ));
+        }
+        sql.push_str("\n             ORDER BY created_at DESC\n             LIMIT ?5 OFFSET ?6");
+        let mut q = sqlx::query(&sql)
+            .bind(&filter.project)
+            .bind(&filter.state)
+            .bind(filter.owner_id)
+            .bind(&filter.sweep_id)
+            .bind(filter.limit.unwrap_or(100))
+            .bind(filter.offset.unwrap_or(0));
+        if let Some(ref tags) = filter.tags {
+            for t in tags {
+                q = q.bind(t);
+            }
+        }
+        let rows = q.fetch_all(&self.pool).await?;
 
         Ok(rows
             .iter()
@@ -817,19 +829,31 @@ impl Storage for SqliteStorage {
     }
 
     async fn count_runs(&self, filter: &RunFilter) -> StorageResult<u64> {
-        let row = sqlx::query(
+        let mut sql = String::from(
             "SELECT COUNT(*) FROM runs
              WHERE (?1 IS NULL OR project = ?1)
                AND (?2 IS NULL OR state = ?2)
                AND (?3 IS NULL OR runs.owner_id = ?3)
                AND (?4 IS NULL OR sweep_id = ?4)",
-        )
-        .bind(&filter.project)
-        .bind(&filter.state)
-        .bind(filter.owner_id)
-        .bind(&filter.sweep_id)
-        .fetch_one(&self.pool)
-        .await?;
+        );
+        let tags_n = filter.tags.as_ref().map_or(0, |t| t.len());
+        for i in 0..tags_n {
+            sql.push_str(&format!(
+                "\n               AND EXISTS (SELECT 1 FROM json_each(runs.tags) je WHERE je.value = ?{})",
+                5 + i
+            ));
+        }
+        let mut q = sqlx::query(&sql)
+            .bind(&filter.project)
+            .bind(&filter.state)
+            .bind(filter.owner_id)
+            .bind(&filter.sweep_id);
+        if let Some(ref tags) = filter.tags {
+            for t in tags {
+                q = q.bind(t);
+            }
+        }
+        let row = q.fetch_one(&self.pool).await?;
         Ok(row.get::<i64, _>("COUNT(*)") as u64)
     }
 
@@ -873,6 +897,40 @@ impl Storage for SqliteStorage {
             return Err(StorageError::NotFound(run_id.into()));
         }
         Ok(())
+    }
+
+    async fn set_run_tags(&self, run_id: &str, tags: &[String]) -> StorageResult<()> {
+        sqlx::query("UPDATE runs SET tags = ? WHERE run_id = ?")
+            .bind(serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into()))
+            .bind(run_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn list_tags(
+        &self,
+        project: Option<&str>,
+        owner_id: Option<i64>,
+    ) -> StorageResult<Vec<(String, u64)>> {
+        // json_each 对 'null'/'[]' 各返回 0/0 个元素;value IS NOT NULL 防御 JSON null 标量
+        let rows = sqlx::query(
+            "SELECT je.value AS tag, COUNT(*) AS cnt
+             FROM runs, json_each(runs.tags) AS je
+             WHERE (?1 IS NULL OR project = ?1)
+               AND (?2 IS NULL OR runs.owner_id = ?2)
+               AND je.value IS NOT NULL
+             GROUP BY je.value
+             ORDER BY cnt DESC, tag ASC",
+        )
+        .bind(project)
+        .bind(owner_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| (r.get::<String, _>("tag"), r.get::<i64, _>("cnt") as u64))
+            .collect())
     }
 
     async fn upsert_summary(&self, summaries: &[SummaryRow]) -> StorageResult<()> {

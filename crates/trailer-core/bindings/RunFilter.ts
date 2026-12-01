@@ -7,4 +7,8 @@ export type RunFilter = { project: string | null, state: string | null, sweep_id
 /**
  * None = 不过滤(admin/后台全量);Some(id) = 只看该用户自己拥有的 run。
  */
-owner_id: bigint | null, };
+owner_id: bigint | null, 
+/**
+ * Some(tags) = run 须包含**全部**列出标签(AND 语义);None/空 = 不过滤。
+ */
+tags: Array<string> | null, };
