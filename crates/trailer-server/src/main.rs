@@ -17,6 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal;
 use tokio::sync::{broadcast, mpsc, Mutex};
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::Level;
@@ -129,10 +131,18 @@ async fn main() {
         summary_tap,
     };
 
+    // HTTP 响应压缩(gzip/br):跳过 SSE 与已压缩的图像/音视频流,避免无效 CPU 开销
+    let compression = CompressionLayer::new().compress_when(
+        DefaultPredicate::new()
+            .and(NotForContentType::new("video/"))
+            .and(NotForContentType::new("audio/")),
+    );
+
     // Build router
     let app = Router::new()
         .merge(routes::router())
         .fallback(get(frontend_fallback))
+        .layer(compression)
         // 允许跨源访问(dev 5173 → server、localhost/127.0.0.1 互访),本地工具 permissive
         .layer(CorsLayer::permissive())
         // HTTP 请求访问日志(方法/路径/状态码/耗时);放最外层以覆盖 CORS preflight
@@ -228,23 +238,22 @@ async fn serve_disk(dir: &std::path::Path, path: &str) -> Response {
     }
     if let Ok(data) = tokio::fs::read(&file_path).await {
         let mime = mime_guess::from_path(&candidate).first_or_octet_stream();
-        // HTML 入口必须 no-cache:浏览器对无缓存头的文档做启发式缓存,前端
-        // 重新构建后(hash 资源名已变)用户仍加载旧 index.html → 引用失效的
-        // 旧 chunk,"改了没生效"。哈希资源(_app/immutable)不受影响。
-        if mime == "text/html" {
-            return (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, "text/html"),
-                    (header::CACHE_CONTROL, "no-cache"),
-                ],
-                data,
-            )
-                .into_response();
-        }
+        // HTML 入口必须 no-cache;哈希不可变产物(_app/immutable/*)长缓存 1 年;其余缓存 1 小时
+        let cache_control = if mime == "text/html" {
+            "no-cache"
+        } else if candidate.starts_with("_app/immutable/")
+            || candidate.contains("/_app/immutable/")
+        {
+            "public, max-age=31536000, immutable"
+        } else {
+            "public, max-age=3600"
+        };
         return (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, mime.as_ref())],
+            [
+                (header::CONTENT_TYPE, mime.as_ref()),
+                (header::CACHE_CONTROL, cache_control),
+            ],
             data,
         )
             .into_response();

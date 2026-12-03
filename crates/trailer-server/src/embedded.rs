@@ -10,6 +10,18 @@ use rust_embed::RustEmbed;
 #[folder = "$CARGO_MANIFEST_DIR/../../trailer-ui/build"]
 pub struct Asset;
 
+/// 静态资源缓存策略:HTML 必须 no-cache(防重建后旧入口引用失效 chunk);
+/// SvelteKit 哈希不可变产物(`_app/immutable/*`)长缓存 1 年;其余缓存 1 小时。
+pub fn static_cache_control(rel_path: &str, mime: &str) -> &'static str {
+    if mime == "text/html" {
+        "no-cache"
+    } else if rel_path.starts_with("_app/immutable/") || rel_path.contains("/_app/immutable/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    }
+}
+
 /// 从嵌入资源提供前端静态文件;未知路径 SPA fallback 到 `index.html`。
 pub fn serve(path: &str) -> Response {
     let rel = path.trim_start_matches('/');
@@ -17,9 +29,13 @@ pub fn serve(path: &str) -> Response {
     match Asset::get(key) {
         Some(file) => {
             let mime = mime_guess::from_path(key).first_or_octet_stream();
+            let cc = static_cache_control(key, mime.as_ref());
             (
                 StatusCode::OK,
-                [(header::CONTENT_TYPE, mime.as_ref())],
+                [
+                    (header::CONTENT_TYPE, mime.as_ref()),
+                    (header::CACHE_CONTROL, cc),
+                ],
                 file.data,
             )
                 .into_response()
@@ -27,7 +43,10 @@ pub fn serve(path: &str) -> Response {
         None => match Asset::get("index.html") {
             Some(index) => (
                 StatusCode::OK,
-                [(header::CONTENT_TYPE, "text/html")],
+                [
+                    (header::CONTENT_TYPE, "text/html"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
                 index.data,
             )
                 .into_response(),
