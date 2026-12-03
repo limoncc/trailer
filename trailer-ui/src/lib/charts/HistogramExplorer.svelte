@@ -3,8 +3,8 @@
   import { refreshInterval } from '$lib/refresh.svelte';
   import type { HistogramPoint } from './HistogramChart.svelte';
 
-  interface Props { runId: string; }
-  let { runId }: Props = $props();
+  interface Props { runId: string; runState?: string; }
+  let { runId, runState = '' }: Props = $props();
 
   let allData = $state<HistogramPoint[]>([]);
   let loading = $state(true);
@@ -77,13 +77,15 @@
   async function loadHistograms(refresh = false) {
     if (!refresh) loading = true;
     try {
-      const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/histograms`);
+      const after = refresh && allData.length > 0 ? Math.max(...allData.map((h) => h.step)) : undefined;
+      const qs = after !== undefined ? `?after_step=${after}` : '';
+      const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/histograms${qs}`);
       if (resp.ok) {
         const data = await resp.json();
         if (!refresh) {
           allData = data;
           hidden = new Set();
-        } else {
+        } else if (data.length > 0) {
           // 增量合并新 step（按 key|context|step 去重），保留已有数据避免重置
           const seen = new Set(allData.map((h) => `${h.key}|${h.context}|${h.step}`));
           const merged = [...allData];
@@ -100,9 +102,9 @@
 
   $effect(() => { if (runId) loadHistograms(); });
 
-  // 运行中 run 实时刷新：按全局 refreshInterval 轮询增量合并新 step
+  // 仅运行中 run 实时刷新(终态 run 不再每 5s 空转重拉)
   $effect(() => {
-    if (!runId || $refreshInterval <= 0) return;
+    if (!runId || $refreshInterval <= 0 || (runState && runState !== 'running')) return;
     const timer = setInterval(() => loadHistograms(true), $refreshInterval * 1000);
     return () => clearInterval(timer);
   });

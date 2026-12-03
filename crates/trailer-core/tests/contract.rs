@@ -2529,3 +2529,332 @@ async fn pg_truncate_after_step_contract() {
     contract_truncate_after_step(store.clone()).await;
     contract_truncate_clears_summary_when_empty(store).await;
 }
+
+// ─── Board 网络优化三后端契约(overview / batch states / 过滤与增量查询 / system/* 增量) ───
+async fn contract_board_network_optimizations(store: Arc<dyn Storage>) {
+    let mk_run = |id: &str, state: &str| RunMeta {
+        run_id: id.into(),
+        project: "net_opt".into(),
+        group_name: None,
+        name: Some(format!("run-{id}")),
+        state: state.into(),
+        config: serde_json::json!({"lr": 0.01}),
+        env: serde_json::json!({"gpu": "H100"}),
+        git_commit: None,
+        sweep_id: None,
+        created_at: 1000.0,
+        heartbeat_at: None,
+        tags: None,
+        owner_id: Some(1),
+    };
+    store.upsert_run(&mk_run("no1", "running")).await.unwrap();
+    store.upsert_run(&mk_run("no2", "finished")).await.unwrap();
+
+    // 1) 空 run 的 tab counts 全 false
+    let empty_counts = store.get_run_tab_counts("no1").await.unwrap();
+    assert!(!empty_counts.metrics);
+    assert!(!empty_counts.histograms);
+    assert!(!empty_counts.texts);
+    assert!(!empty_counts.tables);
+    assert!(!empty_counts.media);
+    assert!(empty_counts.figure_kinds.is_empty());
+    assert_eq!(empty_counts.dashboards, 0);
+
+    // 2) get_runs_states 批量查询
+    let states = store
+        .get_runs_states(&["no1".into(), "no2".into(), "missing".into()])
+        .await
+        .unwrap();
+    assert_eq!(states.get("no1").map(String::as_str), Some("running"));
+    assert_eq!(states.get("no2").map(String::as_str), Some("finished"));
+    assert!(!states.contains_key("missing"));
+
+    // 3) 写入各类数据(含多步与多 figure kind)
+    store
+        .insert_metrics(&[
+            MetricRow {
+                run_id: "no1".into(),
+                step: 10,
+                wall_time: 1001.0,
+                key: "loss".into(),
+                context: "train".into(),
+                value: 1.0,
+            },
+            MetricRow {
+                run_id: "no1".into(),
+                step: 20,
+                wall_time: 1002.0,
+                key: "loss".into(),
+                context: "train".into(),
+                value: 0.5,
+            },
+            // system/* 指标:context 以 system/ 开头,独立 hw_step=5
+            MetricRow {
+                run_id: "no1".into(),
+                step: 5,
+                wall_time: 1002.0,
+                key: "gpu_util".into(),
+                context: "system/nvidia/gpu0".into(),
+                value: 88.0,
+            },
+        ])
+        .await
+        .unwrap();
+
+    store
+        .insert_histograms(&[
+            HistogramRow {
+                run_id: "no1".into(),
+                step: 10,
+                wall_time: 1001.0,
+                key: "w".into(),
+                context: "l1".into(),
+                bucket_limits: vec![0.0, 1.0],
+                bucket_counts: vec![5, 10],
+                min: 0.0,
+                max: 1.0,
+                num: 15,
+                sum: 7.5,
+                sum_squares: 4.0,
+            },
+            HistogramRow {
+                run_id: "no1".into(),
+                step: 20,
+                wall_time: 1002.0,
+                key: "w".into(),
+                context: "l1".into(),
+                bucket_limits: vec![0.0, 1.0],
+                bucket_counts: vec![3, 12],
+                min: 0.0,
+                max: 1.0,
+                num: 15,
+                sum: 8.0,
+                sum_squares: 5.0,
+            },
+        ])
+        .await
+        .unwrap();
+
+    store
+        .insert_texts(&[
+            TextRow {
+                run_id: "no1".into(),
+                step: 1,
+                name: "log_a".into(),
+                body: "a1".into(),
+            },
+            TextRow {
+                run_id: "no1".into(),
+                step: 2,
+                name: "log_b".into(),
+                body: "b2".into(),
+            },
+            TextRow {
+                run_id: "no1".into(),
+                step: 3,
+                name: "log_a".into(),
+                body: "a3".into(),
+            },
+        ])
+        .await
+        .unwrap();
+
+    for (name, kind, step) in [
+        ("img", "png", 10),
+        ("img", "png", 20),
+        ("emb", "pca", 10),
+        ("emb", "pca", 30),
+        ("arch", "model", 0),
+    ] {
+        store
+            .insert_figure(&FigureRow {
+                run_id: "no1".into(),
+                step,
+                name: name.into(),
+                kind: kind.into(),
+                body: format!("{kind}-{step}"),
+            })
+            .await
+            .unwrap();
+    }
+
+    store
+        .insert_table(&TableRow {
+            id: None,
+            run_id: "no1".into(),
+            step: 10,
+            name: "eval".into(),
+            columns: vec!["c1".into(), "c2".into()],
+            data: serde_json::json!([[1, 2], [3, 4]]),
+            row_count: 2,
+            created_at: 1001.0,
+        })
+        .await
+        .unwrap();
+    store
+        .insert_table(&TableRow {
+            id: None,
+            run_id: "no1".into(),
+            step: 20,
+            name: "eval".into(),
+            columns: vec!["c1".into(), "c2".into()],
+            data: serde_json::json!([[5, 6]]),
+            row_count: 1,
+            created_at: 1002.0,
+        })
+        .await
+        .unwrap();
+
+    store
+        .insert_media(&MediaRow {
+            id: None,
+            run_id: "no1".into(),
+            step: 10,
+            name: "sample".into(),
+            kind: "image".into(),
+            ext: "png".into(),
+            hash: "h1".into(),
+            file_path: "media/no1/sample_10.png".into(),
+            size: 123,
+            created_at: 1001.0,
+        })
+        .await
+        .unwrap();
+    store
+        .insert_media(&MediaRow {
+            id: None,
+            run_id: "no1".into(),
+            step: 20,
+            name: "clip".into(),
+            kind: "video".into(),
+            ext: "mp4".into(),
+            hash: "h2".into(),
+            file_path: "media/no1/clip_20.mp4".into(),
+            size: 456,
+            created_at: 1002.0,
+        })
+        .await
+        .unwrap();
+
+    store
+        .insert_run_dashboard(&RunDashboardRow {
+            id: None,
+            run_id: "no1".into(),
+            title: "Main".into(),
+            layout: r#"{"version":3,"widgets":[]}"#.into(),
+            created_at: 1001.0,
+            updated_at: 1001.0,
+        })
+        .await
+        .unwrap();
+
+    // 4) get_run_tab_counts 应准确反映全部类型及去重有序 figure_kinds
+    let counts = store.get_run_tab_counts("no1").await.unwrap();
+    assert!(counts.metrics);
+    assert!(counts.histograms);
+    assert!(counts.texts);
+    assert!(counts.tables);
+    assert!(counts.media);
+    assert_eq!(counts.figure_kinds, vec!["model", "pca", "png"]);
+    assert_eq!(counts.dashboards, 1);
+
+    // 5) query_figures_filtered: kinds + after_step
+    let pca_inc = store
+        .query_figures_filtered("no1", None, Some(&["pca".into()]), Some(10))
+        .await
+        .unwrap();
+    assert_eq!(pca_inc.len(), 1);
+    assert_eq!(pca_inc[0].kind, "pca");
+    assert_eq!(pca_inc[0].step, 30);
+
+    // 6) query_histograms_filtered: after_step
+    let hist_inc = store
+        .query_histograms_filtered("no1", None, None, Some(10))
+        .await
+        .unwrap();
+    assert_eq!(hist_inc.len(), 1);
+    assert_eq!(hist_inc[0].step, 20);
+
+    // 7) query_tables_filtered: include_data=false 不返回 data 矩阵,保留 columns/row_count
+    let tbl_meta = store
+        .query_tables_filtered("no1", None, false, Some(10))
+        .await
+        .unwrap();
+    assert_eq!(tbl_meta.len(), 1);
+    assert_eq!(tbl_meta[0].step, 20);
+    assert_eq!(tbl_meta[0].row_count, 1);
+    assert_eq!(tbl_meta[0].columns, vec!["c1", "c2"]);
+    assert_eq!(tbl_meta[0].data, serde_json::json!([]));
+
+    // 8) query_media_filtered: kind + after_step
+    let med_inc = store
+        .query_media_filtered("no1", None, Some(10))
+        .await
+        .unwrap();
+    assert_eq!(med_inc.len(), 1);
+    assert_eq!(med_inc[0].step, 20);
+    assert_eq!(med_inc[0].kind, "video");
+
+    // 9) query_texts_limited: 空 name 跨全部分组 + after_step + limit 下推
+    let txt_all = store
+        .query_texts_limited("no1", "", Some(1), Some(1))
+        .await
+        .unwrap();
+    assert_eq!(txt_all.len(), 1);
+    assert_eq!(txt_all[0].step, 2);
+
+    // 10) query_metrics 增量:全 run 轮询(key=None)跳过已无新步的普通指标,保留 system/* 独立 hw_step
+    let inc_all = store
+        .query_metrics(&MetricQuery {
+            run_id: Some("no1".into()),
+            after_step: Some(20),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(inc_all.len(), 1);
+    assert_eq!(inc_all[0].key, "gpu_util");
+    assert_eq!(inc_all[0].context, "system/nvidia/gpu0");
+
+    // 单 key 精确查询(batch-query 语义):system/* 也严格遵守 step > after_step
+    let inc_sys_single = store
+        .query_metrics(&MetricQuery {
+            run_id: Some("no1".into()),
+            key: Some("gpu_util".into()),
+            context: Some("system/nvidia/gpu0".into()),
+            after_step: Some(5),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(inc_sys_single.is_empty());
+}
+
+#[tokio::test]
+async fn sqlite_board_network_optimizations() {
+    let store = trailer_core::storage::new_sqlite_storage("sqlite::memory:")
+        .await
+        .expect("failed to open in-memory SQLite");
+    contract_board_network_optimizations(store).await;
+}
+
+#[tokio::test]
+async fn file_board_network_optimizations() {
+    let store = file_store("net_opt").await;
+    contract_board_network_optimizations(store).await;
+    cleanup("net_opt");
+}
+
+#[cfg(feature = "pg")]
+#[tokio::test]
+async fn pg_board_network_optimizations() {
+    let url = std::env::var("TRAILER_PG_URL")
+        .unwrap_or_else(|_| "postgres://trailer:trailer@127.0.0.1:5432/trailer_test".into());
+    let store = trailer_core::storage::new_pg_storage(&url)
+        .await
+        .expect("failed to open PG");
+    for id in ["no1", "no2"] {
+        let _ = store.delete_run(id).await;
+    }
+    contract_board_network_optimizations(store).await;
+}

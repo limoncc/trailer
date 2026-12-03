@@ -1,11 +1,12 @@
 use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::Row;
+use std::collections::HashMap;
 
 use crate::domain::{
     ApiToken, ArtifactMeta, DanmakuMessage, ExploreRow, FigureRow, HistogramRow, MediaRow,
-    MetricQuery, MetricRow, ReportRow, RunDashboardRow, RunFilter, RunMeta, ShareInfo, SummaryRow,
-    TableRow, TextRow, UserRow,
+    MetricQuery, MetricRow, ReportRow, RunDashboardRow, RunFilter, RunMeta, RunTabCounts,
+    ShareInfo, SummaryRow, TableRow, TextRow, UserRow,
 };
 use crate::error::{StorageError, StorageResult};
 use crate::storage::Storage;
@@ -59,24 +60,31 @@ impl PgStorage {
         .execute(&self.pool)
         .await?;
 
-        // metrics 同 step upsert(last-write-wins)迁移(与 sqlite.rs 同款,幂等):
-        // ① 去重历史重复行(ctid 最大 = 最新写入) ② drop 旧非唯一索引
-        // ③ 建唯一索引(唯一索引同等服务 (run_id,key,context,step) 查询计划)
-        sqlx::query(
-            "DELETE FROM metrics a USING metrics b \
-             WHERE a.run_id = b.run_id AND a.key = b.key AND a.context = b.context \
-               AND a.step = b.step AND a.ctid < b.ctid",
+        // metrics 同 step upsert(last-write-wins)迁移:仅在唯一索引尚未建立时执行一次去重,
+        // 避免大库每次重启都做全表自连接 DELETE 扫描。
+        let has_unique_idx: bool = sqlx::query(
+            "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE indexname = 'idx_metrics_unique')",
         )
-        .execute(&self.pool)
-        .await?;
-        sqlx::query("DROP INDEX IF EXISTS idx_metrics_run_key")
+        .fetch_one(&self.pool)
+        .await?
+        .get(0);
+        if !has_unique_idx {
+            sqlx::query(
+                "DELETE FROM metrics a USING metrics b \
+                 WHERE a.run_id = b.run_id AND a.key = b.key AND a.context = b.context \
+                   AND a.step = b.step AND a.ctid < b.ctid",
+            )
             .execute(&self.pool)
             .await?;
-        sqlx::query(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_metrics_unique ON metrics(run_id, key, context, step)",
-        )
-        .execute(&self.pool)
-        .await?;
+            sqlx::query("DROP INDEX IF EXISTS idx_metrics_run_key")
+                .execute(&self.pool)
+                .await?;
+            sqlx::query(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_metrics_unique ON metrics(run_id, key, context, step)",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS histograms (
@@ -319,6 +327,17 @@ impl PgStorage {
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_danmaku_run ON danmaku_messages(run_id, id)")
             .execute(&self.pool)
             .await?;
+        // 补齐日志与 runs 常用查询索引(与 sqlite.rs 对齐,消除全表扫描)
+        for ddl in [
+            "CREATE INDEX IF NOT EXISTS idx_figures_run_kind_step ON figures(run_id, kind, step)",
+            "CREATE INDEX IF NOT EXISTS idx_tables_run_step ON tables(run_id, step)",
+            "CREATE INDEX IF NOT EXISTS idx_media_run_kind_step ON media(run_id, kind, step)",
+            "CREATE INDEX IF NOT EXISTS idx_texts_run_step ON texts(run_id, step)",
+            "CREATE INDEX IF NOT EXISTS idx_runs_project_created ON runs(project, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_runs_state ON runs(state)",
+        ] {
+            sqlx::query(ddl).execute(&self.pool).await?;
+        }
         let _ = sqlx::query(
             "ALTER TABLE danmaku_messages ADD COLUMN IF NOT EXISTS color TEXT NOT NULL DEFAULT ''",
         )
@@ -355,9 +374,9 @@ impl Storage for PgStorage {
     }
 
     async fn query_metrics(&self, q: &MetricQuery) -> StorageResult<Vec<MetricRow>> {
-        // 与 sqlite.rs 同构的两段式采样:窗口函数全分区物化在百万级点 ~6.5s,
-        // 改为 bounds(GROUP BY 索引序聚合) + 每分区 stride 取模采样,语义等价。
-        // 动态拼接过滤条件(同 sqlite.rs:`(? IS NULL OR col=?)` 会妨碍索引选择)
+        // 与 sqlite.rs 同构的两段式采样:
+        //   ① bounds: 按 (run_id, [key], [context]) 走 idx_metrics_unique 聚合 MIN/MAX/COUNT
+        //   ② 每分区按需过滤 after_step(干净的 `step > $n` 走索引,不破坏索引裁剪)
         let max_points = q.max_points.unwrap_or(100_000) as i64;
         let mut bb = sqlx::QueryBuilder::new(
             "SELECT key, context, MIN(step), MAX(step), COUNT(*) FROM metrics WHERE 1=1",
@@ -374,11 +393,6 @@ impl Storage for PgStorage {
             bb.push(" AND context = ");
             bb.push_bind(v.as_str());
         }
-        if let Some(v) = q.after_step {
-            bb.push(" AND (step > ");
-            bb.push_bind(v);
-            bb.push(" OR key LIKE 'system/%')");
-        }
         bb.push(" GROUP BY key, context");
         let bounds = bb.build().fetch_all(&self.pool).await?;
 
@@ -389,11 +403,54 @@ impl Storage for PgStorage {
             let mn: i64 = b.get(2);
             let mx: i64 = b.get(3);
             let count: i64 = b.get(4);
-            let stride = if count <= max_points {
-                1
+            let is_sys = key.starts_with("system/") || context.starts_with("system/");
+            let apply_after = q.after_step.filter(|_| !is_sys || q.key.is_some());
+
+            if let Some(after) = apply_after {
+                if mx <= after {
+                    continue;
+                }
+            }
+
+            let (eff_mn, stride) = if let Some(after) = apply_after {
+                if count <= max_points {
+                    (mn, 1)
+                } else {
+                    let mut cb = sqlx::QueryBuilder::new(
+                        "SELECT MIN(step), COUNT(*) FROM metrics WHERE 1=1",
+                    );
+                    if let Some(v) = &q.run_id {
+                        cb.push(" AND run_id = ");
+                        cb.push_bind(v.as_str());
+                    }
+                    cb.push(" AND key = ");
+                    cb.push_bind(key.as_str());
+                    cb.push(" AND context = ");
+                    cb.push_bind(context.as_str());
+                    cb.push(" AND step > ");
+                    cb.push_bind(after);
+                    let r = cb.build().fetch_one(&self.pool).await?;
+                    let c: i64 = r.get(1);
+                    if c == 0 {
+                        continue;
+                    }
+                    let m: i64 = r.get(0);
+                    let s = if c <= max_points {
+                        1
+                    } else {
+                        (c + max_points - 1) / max_points
+                    };
+                    (m, s)
+                }
             } else {
-                (count + max_points - 1) / max_points
+                let s = if count <= max_points {
+                    1
+                } else {
+                    (count + max_points - 1) / max_points
+                };
+                (mn, s)
             };
+
             let mut sb = sqlx::QueryBuilder::new(
                 "SELECT run_id, step, wall_time, key, context, value FROM metrics WHERE 1=1",
             );
@@ -405,18 +462,20 @@ impl Storage for PgStorage {
             sb.push_bind(key.as_str());
             sb.push(" AND context = ");
             sb.push_bind(context.as_str());
-            if let Some(v) = q.after_step {
-                sb.push(" AND (step > ");
-                sb.push_bind(v);
-                sb.push(" OR key LIKE 'system/%')");
+            if let Some(after) = apply_after {
+                sb.push(" AND step > ");
+                sb.push_bind(after);
             }
-            sb.push(" AND ((step - ");
-            sb.push_bind(mn);
-            sb.push(") % ");
-            sb.push_bind(stride);
-            sb.push(" = 0 OR step = ");
-            sb.push_bind(mx);
-            sb.push(") ORDER BY step ASC");
+            if stride > 1 {
+                sb.push(" AND ((step - ");
+                sb.push_bind(eff_mn);
+                sb.push(") % ");
+                sb.push_bind(stride);
+                sb.push(" = 0 OR step = ");
+                sb.push_bind(mx);
+                sb.push(")");
+            }
+            sb.push(" ORDER BY step ASC");
             let rows = sb.build().fetch_all(&self.pool).await?;
             out.extend(rows.iter().map(|r| MetricRow {
                 run_id: r.get("run_id"),
@@ -552,20 +611,38 @@ impl Storage for PgStorage {
         key: Option<&str>,
         context: Option<&str>,
     ) -> StorageResult<Vec<HistogramRow>> {
-        let rows = sqlx::query(
+        self.query_histograms_filtered(run_id, key, context, None)
+            .await
+    }
+
+    async fn query_histograms_filtered(
+        &self,
+        run_id: &str,
+        key: Option<&str>,
+        context: Option<&str>,
+        after_step: Option<i64>,
+    ) -> StorageResult<Vec<HistogramRow>> {
+        let mut qb = sqlx::QueryBuilder::new(
             "SELECT run_id, step, wall_time, key, context,
                     bucket_limits, bucket_counts, min, max, num, sum, sum_squares
              FROM histograms
-             WHERE run_id = $1
-               AND ($2::text IS NULL OR key = $2)
-               AND ($3::text IS NULL OR context = $3)
-             ORDER BY step ASC",
-        )
-        .bind(run_id)
-        .bind(key)
-        .bind(context)
-        .fetch_all(&self.pool)
-        .await?;
+             WHERE run_id = ",
+        );
+        qb.push_bind(run_id);
+        if let Some(k) = key {
+            qb.push(" AND key = ");
+            qb.push_bind(k);
+        }
+        if let Some(c) = context {
+            qb.push(" AND context = ");
+            qb.push_bind(c);
+        }
+        if let Some(after) = after_step {
+            qb.push(" AND step > ");
+            qb.push_bind(after);
+        }
+        qb.push(" ORDER BY step ASC");
+        let rows = qb.build().fetch_all(&self.pool).await?;
 
         Ok(rows
             .iter()
@@ -943,6 +1020,58 @@ impl Storage for PgStorage {
         }))
     }
 
+    async fn get_runs_states(&self, run_ids: &[String]) -> StorageResult<HashMap<String, String>> {
+        if run_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut qb = sqlx::QueryBuilder::new("SELECT run_id, state FROM runs WHERE run_id IN (");
+        {
+            let mut sep = qb.separated(", ");
+            for rid in run_ids {
+                sep.push_bind(rid.as_str());
+            }
+        }
+        qb.push(")");
+        let rows = qb.build().fetch_all(&self.pool).await?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for r in rows {
+            out.insert(r.get::<String, _>(0), r.get::<String, _>(1));
+        }
+        Ok(out)
+    }
+
+    async fn get_run_tab_counts(&self, run_id: &str) -> StorageResult<RunTabCounts> {
+        let row = sqlx::query(
+            "SELECT
+                EXISTS(SELECT 1 FROM metrics WHERE run_id = $1),
+                EXISTS(SELECT 1 FROM histograms WHERE run_id = $1),
+                EXISTS(SELECT 1 FROM texts WHERE run_id = $1),
+                EXISTS(SELECT 1 FROM tables WHERE run_id = $1),
+                EXISTS(SELECT 1 FROM media WHERE run_id = $1),
+                (SELECT COUNT(*) FROM run_dashboards WHERE run_id = $1)",
+        )
+        .bind(run_id)
+        .fetch_one(&self.pool)
+        .await?;
+
+        let kind_rows = sqlx::query(
+            "SELECT DISTINCT kind FROM figures WHERE run_id = $1 ORDER BY kind ASC",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(RunTabCounts {
+            metrics: row.get::<bool, _>(0),
+            histograms: row.get::<bool, _>(1),
+            texts: row.get::<bool, _>(2),
+            tables: row.get::<bool, _>(3),
+            media: row.get::<bool, _>(4),
+            figure_kinds: kind_rows.into_iter().map(|r| r.get::<String, _>(0)).collect(),
+            dashboards: row.get::<i64, _>(5) as u64,
+        })
+    }
+
     async fn heartbeat(&self, run_id: &str, ts: f64) -> StorageResult<()> {
         let n = sqlx::query("UPDATE runs SET heartbeat_at = $1 WHERE run_id = $2")
             .bind(ts)
@@ -1060,28 +1189,35 @@ impl Storage for PgStorage {
         name: &str,
         after_step: Option<i64>,
     ) -> StorageResult<Vec<TextRow>> {
-        let rows = if name.is_empty() {
-            sqlx::query(
-                "SELECT run_id, step, name, body FROM texts
-                 WHERE run_id = $1 AND ($2::bigint IS NULL OR step > $2)
-                 ORDER BY step",
-            )
-            .bind(run_id)
-            .bind(after_step)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT run_id, step, name, body FROM texts
-                 WHERE run_id = $1 AND name = $2 AND ($3::bigint IS NULL OR step > $3)
-                 ORDER BY step",
-            )
-            .bind(run_id)
-            .bind(name)
-            .bind(after_step)
-            .fetch_all(&self.pool)
-            .await?
-        };
+        self.query_texts_limited(run_id, name, after_step, None)
+            .await
+    }
+
+    async fn query_texts_limited(
+        &self,
+        run_id: &str,
+        name: &str,
+        after_step: Option<i64>,
+        limit: Option<usize>,
+    ) -> StorageResult<Vec<TextRow>> {
+        let mut qb = sqlx::QueryBuilder::new(
+            "SELECT run_id, step, name, body FROM texts WHERE run_id = ",
+        );
+        qb.push_bind(run_id);
+        if !name.is_empty() {
+            qb.push(" AND name = ");
+            qb.push_bind(name);
+        }
+        if let Some(after) = after_step {
+            qb.push(" AND step > ");
+            qb.push_bind(after);
+        }
+        qb.push(" ORDER BY step ASC");
+        if let Some(lim) = limit {
+            qb.push(" LIMIT ");
+            qb.push_bind(lim as i64);
+        }
+        let rows = qb.build().fetch_all(&self.pool).await?;
         Ok(rows
             .iter()
             .map(|r| TextRow {
@@ -1112,24 +1248,51 @@ impl Storage for PgStorage {
         run_id: &str,
         name: Option<&str>,
     ) -> StorageResult<Vec<FigureRow>> {
-        let query = if name.is_some() {
-            "SELECT run_id, step, name, kind, body FROM figures WHERE run_id = $1 AND name = $2 ORDER BY step"
-        } else {
-            "SELECT run_id, step, name, kind, body FROM figures WHERE run_id = $1 ORDER BY step"
-        };
-        let mut q = sqlx::query_as::<_, (String, i64, String, String, String)>(query).bind(run_id);
-        if let Some(n) = name {
-            q = q.bind(n);
+        self.query_figures_filtered(run_id, name, None, None).await
+    }
+
+    async fn query_figures_filtered(
+        &self,
+        run_id: &str,
+        name: Option<&str>,
+        kinds: Option<&[String]>,
+        after_step: Option<i64>,
+    ) -> StorageResult<Vec<FigureRow>> {
+        if let Some(ks) = kinds {
+            if ks.is_empty() {
+                return Ok(Vec::new());
+            }
         }
-        let rows = q.fetch_all(&self.pool).await?;
+        let mut qb = sqlx::QueryBuilder::new(
+            "SELECT run_id, step, name, kind, body FROM figures WHERE run_id = ",
+        );
+        qb.push_bind(run_id);
+        if let Some(n) = name {
+            qb.push(" AND name = ");
+            qb.push_bind(n);
+        }
+        if let Some(ks) = kinds {
+            qb.push(" AND kind IN (");
+            let mut sep = qb.separated(", ");
+            for k in ks {
+                sep.push_bind(k.as_str());
+            }
+            qb.push(")");
+        }
+        if let Some(after) = after_step {
+            qb.push(" AND step > ");
+            qb.push_bind(after);
+        }
+        qb.push(" ORDER BY step ASC");
+        let rows = qb.build().fetch_all(&self.pool).await?;
         Ok(rows
             .iter()
-            .map(|(run_id, step, name, kind, body)| FigureRow {
-                run_id: run_id.clone(),
-                step: *step,
-                name: name.clone(),
-                kind: kind.clone(),
-                body: body.clone(),
+            .map(|r| FigureRow {
+                run_id: r.get("run_id"),
+                step: r.get("step"),
+                name: r.get("name"),
+                kind: r.get("kind"),
+                body: r.get("body"),
             })
             .collect())
     }
@@ -1545,32 +1708,50 @@ impl Storage for PgStorage {
     }
 
     async fn query_tables(&self, run_id: &str, name: Option<&str>) -> StorageResult<Vec<TableRow>> {
-        let query = if name.is_some() {
-            "SELECT id, run_id, step, name, columns, data, row_count, created_at FROM tables WHERE run_id = $1 AND name = $2 ORDER BY step".to_string()
+        self.query_tables_filtered(run_id, name, true, None).await
+    }
+
+    async fn query_tables_filtered(
+        &self,
+        run_id: &str,
+        name: Option<&str>,
+        include_data: bool,
+        after_step: Option<i64>,
+    ) -> StorageResult<Vec<TableRow>> {
+        let select = if include_data {
+            "SELECT id, run_id, step, name, columns, data, row_count, created_at FROM tables WHERE run_id = "
         } else {
-            format!("SELECT id, run_id, step, name, columns, data, row_count, created_at FROM tables WHERE run_id = $1 ORDER BY step")
+            "SELECT id, run_id, step, name, columns, row_count, created_at FROM tables WHERE run_id = "
         };
-        let mut q =
-            sqlx::query_as::<_, (i64, String, i64, String, String, String, i64, f64)>(&query)
-                .bind(run_id);
+        let mut qb = sqlx::QueryBuilder::new(select);
+        qb.push_bind(run_id);
         if let Some(n) = name {
-            q = q.bind(n);
+            qb.push(" AND name = ");
+            qb.push_bind(n);
         }
-        let rows = q.fetch_all(&self.pool).await?;
+        if let Some(after) = after_step {
+            qb.push(" AND step > ");
+            qb.push_bind(after);
+        }
+        qb.push(" ORDER BY step ASC");
+        let rows = qb.build().fetch_all(&self.pool).await?;
         Ok(rows
             .iter()
-            .map(
-                |(id, run_id, step, name, cols, data, row_count, created_at)| TableRow {
-                    id: Some(*id),
-                    run_id: run_id.clone(),
-                    step: *step,
-                    name: name.clone(),
-                    columns: serde_json::from_str(cols).unwrap_or_default(),
-                    data: serde_json::from_str(data).unwrap_or(serde_json::Value::Null),
-                    row_count: *row_count,
-                    created_at: *created_at,
+            .map(|r| TableRow {
+                id: Some(r.get("id")),
+                run_id: r.get("run_id"),
+                step: r.get("step"),
+                name: r.get("name"),
+                columns: serde_json::from_str(r.get::<&str, _>("columns")).unwrap_or_default(),
+                data: if include_data {
+                    serde_json::from_str(r.get::<&str, _>("data"))
+                        .unwrap_or(serde_json::Value::Null)
+                } else {
+                    serde_json::Value::Array(Vec::new())
                 },
-            )
+                row_count: r.get("row_count"),
+                created_at: r.get("created_at"),
+            })
             .collect())
     }
 
@@ -1612,81 +1793,46 @@ impl Storage for PgStorage {
     }
 
     async fn query_media(&self, run_id: &str, kind: Option<&str>) -> StorageResult<Vec<MediaRow>> {
-        let result: Vec<MediaRow> = if let Some(k) = kind {
-            sqlx::query_as::<
-                _,
-                (
-                    i64,
-                    String,
-                    i64,
-                    String,
-                    String,
-                    String,
-                    String,
-                    String,
-                    i64,
-                    f64,
-                ),
-            >(
-                "SELECT id, run_id, step, name, kind, ext, hash, file_path, size, created_at
-                 FROM media WHERE run_id = $1 AND kind = $2 ORDER BY step",
-            )
-            .bind(run_id)
-            .bind(k)
-            .fetch_all(&self.pool)
-            .await?
-            .into_iter()
+        self.query_media_filtered(run_id, kind, None).await
+    }
+
+    async fn query_media_filtered(
+        &self,
+        run_id: &str,
+        kind: Option<&str>,
+        after_step: Option<i64>,
+    ) -> StorageResult<Vec<MediaRow>> {
+        let mut qb = sqlx::QueryBuilder::new(
+            "SELECT id, run_id, step, name, kind, ext, hash, file_path, size, created_at
+             FROM media
+             WHERE run_id = ",
+        );
+        qb.push_bind(run_id);
+        if let Some(k) = kind {
+            qb.push(" AND kind = ");
+            qb.push_bind(k);
+        }
+        if let Some(after) = after_step {
+            qb.push(" AND step > ");
+            qb.push_bind(after);
+        }
+        qb.push(" ORDER BY step ASC");
+        let rows = qb.build().fetch_all(&self.pool).await?;
+        Ok(rows
+            .iter()
             .map(|r| MediaRow {
-                id: Some(r.0),
-                run_id: r.1,
-                step: r.2,
-                name: r.3,
-                kind: r.4,
-                ext: r.5,
-                hash: r.6,
-                file_path: r.7,
-                size: r.8,
-                created_at: r.9,
+                id: Some(r.get("id")),
+                run_id: r.get("run_id"),
+                step: r.get("step"),
+                name: r.get("name"),
+                kind: r.get("kind"),
+                ext: r.get("ext"),
+                hash: r.get("hash"),
+                file_path: r.get("file_path"),
+                size: r.get("size"),
+                created_at: r.get("created_at"),
             })
-            .collect()
-        } else {
-            sqlx::query_as::<
-                _,
-                (
-                    i64,
-                    String,
-                    i64,
-                    String,
-                    String,
-                    String,
-                    String,
-                    String,
-                    i64,
-                    f64,
-                ),
-            >(
-                "SELECT id, run_id, step, name, kind, ext, hash, file_path, size, created_at
-                 FROM media WHERE run_id = $1 ORDER BY step",
-            )
-            .bind(run_id)
-            .fetch_all(&self.pool)
-            .await?
-            .into_iter()
-            .map(|r| MediaRow {
-                id: Some(r.0),
-                run_id: r.1,
-                step: r.2,
-                name: r.3,
-                kind: r.4,
-                ext: r.5,
-                hash: r.6,
-                file_path: r.7,
-                size: r.8,
-                created_at: r.9,
-            })
-            .collect()
-        };
-        Ok(result)
+            .collect())
     }
 
     async fn get_media_by_id(&self, id: i64) -> StorageResult<Option<MediaRow>> {

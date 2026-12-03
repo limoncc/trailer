@@ -12,7 +12,8 @@
   async function loadStats() {
     await authReady();
     const [runsResp, reportsResp] = await Promise.all([
-      fetch('/api/v1/runs?limit=10000').catch(() => null),
+      // 首页统计仅需 state 与 created_at,fields=lite 省略庞大的 config/env/summary
+      fetch('/api/v1/runs?limit=10000&fields=lite').catch(() => null),
       fetch('/api/v1/reports').catch(() => null),
     ]);
 
@@ -30,8 +31,11 @@
     activity = act;
   }
 
-  // Re-fetch stats every time the page is navigated to
-  $effect(() => { page.url; loadStats(); });
+  // 仅在无 ?project 首页视图下拉统计,避免项目实验列表页白拉 10000 条 run
+  $effect(() => {
+    page.url;
+    if (!project) loadStats();
+  });
 </script>
 
 {#if project}

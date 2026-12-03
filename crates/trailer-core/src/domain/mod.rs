@@ -287,3 +287,16 @@ pub struct DanmakuMessage {
     pub client_id: String,
     pub created_at: f64,
 }
+
+/// 单个 run 各数据标签页的存在性摘要(不读任何 body/data/bucket 大载荷)。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTabCounts {
+    pub metrics: bool,
+    pub histograms: bool,
+    pub texts: bool,
+    pub tables: bool,
+    pub media: bool,
+    /// figures 表中实际存在的去重 kind(如 png/g2/pca/landscape/model),有序返回
+    pub figure_kinds: Vec<String>,
+    pub dashboards: u64,
+}

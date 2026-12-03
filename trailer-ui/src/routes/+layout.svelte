@@ -229,7 +229,8 @@
     // 分享链接匿名访客:runs 列表接口仅登录可用(必 401),跳过避免控制台 401 噪音
     if (isShareView() && !localStorage.getItem('trailer_token')) return;
     try {
-      const resp = await fetch('/api/v1/runs?limit=1000');
+      // 侧边栏仅需 project/owner_id/run_id/name/created_at,fields=lite 省略 config/env/summary
+      const resp = await fetch('/api/v1/runs?limit=1000&fields=lite');
       if (resp.ok) {
         const runs = await resp.json();
         const projSet = new Set<string>();
