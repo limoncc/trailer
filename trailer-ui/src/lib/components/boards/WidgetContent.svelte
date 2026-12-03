@@ -607,10 +607,11 @@
   }
 
   // 媒体文件流需鉴权:fetch(带 token)→ object URL(同 MediaExplorer)。
-  // 网络请求属于 effect 的合法用途;缓存读用 untrack 包住,避免 effect 读写自身依赖的状态。
+  // 仅当卡片进入视口附近(inView)后才下载二进制媒体,避免屏外图片/视频/音频阻塞首屏;
+  // 卸载时释放 ObjectURL 防内存泄漏。
   let blobUrls = $state<Map<number, string>>(new Map());
   $effect(() => {
-    if (!mediaRow) return;
+    if (!inView || !mediaRow) return;
     const id = mediaRow.id;
     if (untrack(() => blobUrls.has(id))) return;
     const url = `/api/v1/runs/${encodeURIComponent(runId)}/media/${id}/file`;
@@ -622,6 +623,11 @@
         });
       })
       .catch(() => {});
+  });
+  $effect(() => {
+    return () => {
+      for (const u of untrack(() => blobUrls.values())) URL.revokeObjectURL(u);
+    };
   });
 </script>
 

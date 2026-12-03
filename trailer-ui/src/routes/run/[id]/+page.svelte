@@ -20,7 +20,17 @@
   import { tagChipStyle } from '$lib/utils/tagColor';
   import { isShareView } from '$lib/utils/shareView';
   import type { MetricRef } from '$lib/utils/explore';
-  import type { RunInfo } from '$lib/utils/dashboard';
+  import { parseLayout, type RunInfo } from '$lib/utils/dashboard';
+  import { collectBoardMetrics } from '$lib/components/boards/boardsData';
+
+  interface BoardItem {
+    id: string;
+    run_id: string;
+    title: string;
+    layout: string;
+    created_at: number;
+    updated_at: number;
+  }
 
   interface MetricGroup {
     key: string;
@@ -54,8 +64,11 @@
   // 分享链接只读视图(?token= 匿名访问):隐藏 Share/Resume 等写入口
   const shareView = isShareView();
 
-  // 各 tab 是否有数据（决定是否显示对应标签）
-  let tabDataLoaded = $state(false);
+  // 各 tab 是否有数据（决定是否显示对应标签）+ /overview 一次带回的 dashboards
+  let overviewLoaded = $state(false);
+  let overviewDashboards = $state<BoardItem[] | null>(null);
+  let allMetricsLoaded = $state(false);
+  let loadingAllMetrics = false;
   let tabData = $state({
     config: false,
     metrics: false,
@@ -83,27 +96,68 @@
     { k: 'boards', l: 'Boards', has: true },
   ]);
 
-  /// 并行探测各数据类型是否存在(仅首次加载),决定 tab 显隐。
-  async function loadTabAvailability(id: string) {
+  /// 单次轻量 /overview 探测全部 tab 存在性并带回 dashboards(不读任何 body/data/bucket,
+  /// 替代原本 5 个全量日志接口 + 重复 /dashboards 请求)。
+  async function loadOverview(id: string): Promise<boolean> {
     await authReady();
     try {
-      const [hist, figs, texts, media, tables] = await Promise.all([
-        fetch(`/api/v1/runs/${encodeURIComponent(id)}/histograms`).then(r => (r.ok ? r.json() : [])),
-        fetch(`/api/v1/runs/${encodeURIComponent(id)}/figures`).then(r => (r.ok ? r.json() : [])),
-        fetch(`/api/v1/runs/${encodeURIComponent(id)}/texts`).then(r => (r.ok ? r.json() : [])),
-        fetch(`/api/v1/runs/${encodeURIComponent(id)}/media`).then(r => (r.ok ? r.json() : [])),
-        fetch(`/api/v1/runs/${encodeURIComponent(id)}/tables`).then(r => (r.ok ? r.json() : [])),
-      ]);
-      tabData.histograms = Array.isArray(hist) && hist.length > 0;
-      tabData.figures = Array.isArray(figs) && figs.some((f: any) => f.kind !== 'model' && f.kind !== 'pca' && f.kind !== 'landscape');
-      tabData.pca = Array.isArray(figs) && figs.some((f: any) => f.kind === 'pca');
-      tabData.landscape = Array.isArray(figs) && figs.some((f: any) => f.kind === 'landscape');
-      tabData.model = Array.isArray(figs) && figs.some((f: any) => f.kind === 'model');
-      tabData.texts = Array.isArray(texts) && texts.length > 0;
-      tabData.media = Array.isArray(media) && media.length > 0;
-      tabData.tables = Array.isArray(tables) && tables.length > 0;
-    } catch { /* 探测失败时对应 tab 保持隐藏 */ }
-    tabDataLoaded = true;
+      const resp = await fetch(`/api/v1/runs/${encodeURIComponent(id)}/overview`);
+      if (resp.ok) {
+        const ov = await resp.json();
+        const t = ov.tabs ?? {};
+        tabData.metrics = !!t.metrics;
+        tabData.histograms = !!t.histograms;
+        tabData.figures = !!t.figures;
+        tabData.pca = !!t.pca;
+        tabData.landscape = !!t.landscape;
+        tabData.model = !!t.model;
+        tabData.texts = !!t.texts;
+        tabData.media = !!t.media;
+        tabData.tables = !!t.tables;
+        overviewDashboards = Array.isArray(ov.dashboards) ? ov.dashboards : [];
+        overviewLoaded = true;
+        return true;
+      }
+    } catch { /* 回退到默认展示 */ }
+    overviewDashboards = null;
+    overviewLoaded = true;
+    return false;
+  }
+
+  /// 首次拉取 run 元信息(config / env / tags / GPU 型号)
+  async function loadRunMeta(id: string) {
+    await authReady();
+    try {
+      const meta = await fetchRunMeta(id);
+      if (meta) {
+        runState = meta.state ?? '';
+        runConfig = meta.config || null;
+        runTags = meta.tags ?? [];
+        runInfo = {
+          createdAt: meta.created_at,
+          heartbeatAt: meta.heartbeat_at ?? undefined,
+          config: meta.config || null,
+          gpuCount: Array.isArray(meta.env?.hardware?.gpus) ? meta.env.hardware.gpus.length : undefined,
+        };
+        const gpus = meta.env?.hardware?.gpus;
+        if (Array.isArray(gpus)) {
+          const named = gpus.filter((g): g is GpuInfo & { name: string } => !!g?.name);
+          gpuNames = new Map(named.map((g) => [`system/${g.vendor}/gpu${g.index}`, g.name]));
+        }
+      }
+      tabData.config = !!runConfig && Object.keys(runConfig).length > 0;
+    } catch {}
+  }
+
+  /// 轮询期间轻量刷状态(走 /runs/states,不重拉 config/env)
+  async function refreshRunState(id: string) {
+    try {
+      const resp = await fetch(`/api/v1/runs/states?run_ids=${encodeURIComponent(id)}`);
+      if (resp.ok) {
+        const states = (await resp.json()) as Record<string, string>;
+        if (typeof states[id] === 'string') runState = states[id];
+      }
+    } catch {}
   }
 
   async function createShare() {
@@ -198,78 +252,112 @@
   // Track the maximum step seen so the next poll only fetches newer points.
   let maxStep = $state(0);
 
+  function mergeIncomingMetrics(incomingList: MetricGroup[], replaceAll: boolean) {
+    if (replaceAll) {
+      metrics = incomingList;
+      if (incomingList.length > 0) tabData.metrics = true;
+      hidden = new Set();
+    } else if (incomingList.length > 0) {
+      const metricMap = new Map(metrics.map(m => [metricId(m), m]));
+      let added: MetricGroup[] = [];
+      for (const incoming of incomingList) {
+        if (!incoming.points || incoming.points.length === 0) continue;
+        const key = metricId(incoming);
+        const existing = metricMap.get(key);
+        if (existing) {
+          const seenSteps = new Set(existing.points.map(p => p.step));
+          const fresh = incoming.points.filter(p => !seenSteps.has(p.step));
+          if (fresh.length > 0) {
+            existing.points = [...existing.points, ...fresh].sort((a, b) => a.step - b.step);
+          }
+        } else {
+          added.push(incoming);
+          metricMap.set(key, incoming);
+        }
+      }
+      if (added.length > 0) metrics = [...metrics, ...added];
+      if (metrics.length > 0) tabData.metrics = true;
+    }
+    for (const m of metrics) {
+      for (const p of m.points) {
+        if (p.step > maxStep) maxStep = p.step;
+      }
+    }
+  }
+
+  /// 按需批量拉取指定指标(Boards 首屏/切换子看板/局部增量轮询用,走 batch-query + LttbCache)
+  async function loadMetricsBatch(id: string, refs: MetricRef[], opts?: { refresh?: boolean }) {
+    await authReady();
+    const refreshing = opts?.refresh ?? false;
+    const existingMap = new Map(metrics.map(m => [metricId(m), m]));
+    const seen = new Set<string>();
+    const queries: Array<{ run_id: string; key: string; context: string; max_points: number; after_step?: number }> = [];
+    for (const r of refs) {
+      const mid = r.context ? `${r.key}[${r.context}]` : r.key;
+      if (seen.has(mid)) continue;
+      seen.add(mid);
+      const existing = existingMap.get(mid);
+      if (!refreshing && existing) continue;
+      const after = refreshing && existing && existing.points.length > 0
+        ? existing.points.reduce((mx, p) => Math.max(mx, p.step), -1)
+        : undefined;
+      queries.push({
+        run_id: id,
+        key: r.key,
+        context: r.context,
+        max_points: 500,
+        ...(after !== undefined && after >= 0 ? { after_step: after } : {}),
+      });
+    }
+    if (queries.length === 0) {
+      if (!refreshing) loading = false;
+      return;
+    }
+    try {
+      const resp = await fetch('/api/v1/metrics:batch-query', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ queries }),
+      });
+      if (resp.ok) {
+        const data: MetricGroup[] = await resp.json();
+        mergeIncomingMetrics(data, false);
+      }
+    } catch {}
+    if (!refreshing) loading = false;
+  }
+
   async function loadMetrics(id: string, opts?: { refresh?: boolean }) {
     await authReady();
     const refreshing = opts?.refresh ?? false;
     if (!refreshing) loading = true;
 
     try {
-      // Build URL: after first load, use after_step to get only new points
       let url = `/api/v1/metrics?run_id=${encodeURIComponent(id)}&max_points=1000`;
       if (refreshing && maxStep > 0) url += `&after_step=${maxStep}`;
 
       const metricsResp = await fetch(url);
-
       if (metricsResp.ok) {
         const data: MetricGroup[] = await metricsResp.json();
-
-        if (!refreshing) {
-          // First load: fresh data
-          metrics = data;
-          tabData.metrics = data.length > 0;
-          hidden = new Set();
-        } else {
-          // Refresh: append new points to existing metric groups
-          const metricMap = new Map(metrics.map(m => [metricId(m), m]));
-          for (const incoming of data) {
-            const key = metricId(incoming);
-            const existing = metricMap.get(key);
-            if (existing) {
-              // Merge points — avoid duplicates by step
-              const seenSteps = new Set(existing.points.map(p => p.step));
-              for (const p of incoming.points) {
-                if (!seenSteps.has(p.step)) {
-                  existing.points = [...existing.points, p];
-                  seenSteps.add(p.step);
-                }
-              }
-            } else {
-              // New metric appeared (e.g. user started logging a new key)
-              metrics = [...metrics, incoming];
-            }
-          }
-        }
-
-        // Update maxStep from all metric points
-        for (const m of metrics) {
-          for (const p of m.points) {
-            if (p.step > maxStep) maxStep = p.step;
-          }
-        }
+        mergeIncomingMetrics(data, !refreshing);
       }
-
-      // run 元信息:单 run 详情优先(支持匿名 share token;runs 列表接口对分享访客 401,
-      // 曾致分享视图 GPU 数缺失、Boards 成本卡恒为 0),详情不可用时回退列表
-      const meta = await fetchRunMeta(id);
-      if (meta) {
-        runState = meta.state ?? '';
-        runConfig = meta.config || null;
-        runTags = meta.tags ?? [];
-        runInfo = {
-          createdAt: meta.created_at,
-          heartbeatAt: meta.heartbeat_at ?? undefined,
-          config: meta.config || null,
-          gpuCount: Array.isArray(meta.env?.hardware?.gpus) ? meta.env.hardware.gpus.length : undefined,
-        };
-        const gpus = meta.env?.hardware?.gpus;
-        if (Array.isArray(gpus)) {
-          const named = gpus.filter((g): g is GpuInfo & { name: string } => !!g?.name);
-          gpuNames = new Map(named.map((g) => [`system/${g.vendor}/gpu${g.index}`, g.name]));
-        }
+      if (refreshing) {
+        await refreshRunState(id);
       }
-      tabData.config = !!runConfig && Object.keys(runConfig).length > 0;
     } catch (_) {}
     loading = false;
+  }
+
+  /// 按需补齐当前 run 的全量指标(切到 Metrics tab、打开 WidgetPicker、回放或生成默认看板时调用)
+  async function ensureAllMetrics() {
+    if (allMetricsLoaded || loadingAllMetrics || !runId) return;
+    loadingAllMetrics = true;
+    try {
+      await loadMetrics(runId);
+      allMetricsLoaded = true;
+    } finally {
+      loadingAllMetrics = false;
+    }
   }
 
   // Drag-and-drop reorder
@@ -326,25 +414,49 @@
   $effect(() => {
     const id = page.params.id;
     if (id && id !== runId) {
-      runId = id; maxStep = 0;
-      // 首次加载:两个加载都完成后才做一次落点决策。
-      // 不能在单个加载完成时就决策——metrics/config 尚在加载会被误判为无数据。
-      // 默认落在 Boards;没有看板时跳到 Metrics;
-      // 非 Boards 落点时,仅当当前数据 tab 无数据才切到第一个有数据的 tab。
-      Promise.all([loadMetrics(id), loadTabAvailability(id)]).then(async () => {
+      runId = id;
+      maxStep = 0;
+      overviewLoaded = false;
+      overviewDashboards = null;
+      allMetricsLoaded = false;
+      loadingAllMetrics = false;
+      metrics = [];
+      loading = true;
+      // 首次加载:轻量 /overview + 单 run 元信息并行(均为 <2KB),按看板实际需要再拉指标
+      Promise.all([loadOverview(id), loadRunMeta(id)]).then(async ([ok]) => {
+        if (runId !== id) return;
         const firstVisible = () => {
           const visible = tabs.filter(t => t.has && t.k !== 'boards');
           if (visible.length > 0) tab = visible[0].k as typeof tab;
         };
-        if (tab !== 'boards') {
-          if (!tabs.some(t => t.k === tab && t.has)) firstVisible();
-          return;
+        if (tab === 'boards' && ok && overviewDashboards && overviewDashboards.length === 0) {
+          tab = tabData.metrics ? 'metrics' : (tabs.find(t => t.has && t.k !== 'boards')?.k as typeof tab) ?? 'metrics';
+        } else if (tab !== 'boards' && !tabs.some(t => t.k === tab && t.has)) {
+          firstVisible();
         }
-        try {
-          const resp = await fetch(`/api/v1/runs/${encodeURIComponent(id)}/dashboards`);
-          if (resp.ok && (await resp.json()).length === 0) tab = 'metrics';
-        } catch { /* 探测失败保持 Boards,避免误跳 */ }
+
+        if (tab === 'boards' && ok && overviewDashboards && overviewDashboards.length > 0) {
+          const parsed = parseLayout(overviewDashboards[0].layout);
+          const refs = collectBoardMetrics(parsed.widgets);
+          if (tabData.metrics) refs.push({ key: 'restart', context: 'meta' });
+          if (refs.length > 0) {
+            await loadMetricsBatch(id, refs);
+          } else {
+            loading = false;
+          }
+        } else if (tab === 'metrics' || !ok) {
+          await ensureAllMetrics();
+        } else {
+          loading = false;
+        }
       });
+    }
+  });
+
+  // 切到 Metrics tab 时若此前仅加载了 Boards 子集指标,按需补齐全部指标
+  $effect(() => {
+    if (tab === 'metrics' && overviewLoaded && !allMetricsLoaded && runId) {
+      ensureAllMetrics();
     }
   });
 
@@ -353,10 +465,19 @@
     const id = page.params.id;
     if (!id || $refreshInterval <= 0) return;
     const timer = setInterval(() => {
-      // 历史 run 不再轮询(runState 空=元信息未返回,保守继续);running→finished
-      // 由最后一次成功轮询的 fetchRunMeta 翻转后自然停。interval 回调内读取
-      // 不会被本 effect 追踪(只追踪 effect 体同步执行时的读)。
-      if (id && (runState === '' || runState === 'running')) loadMetrics(id, { refresh: true });
+      if (!id || (runState !== '' && runState !== 'running')) return;
+      if (allMetricsLoaded) {
+        loadMetrics(id, { refresh: true });
+      } else {
+        refreshRunState(id);
+        if (metrics.length > 0) {
+          loadMetricsBatch(
+            id,
+            metrics.map((m) => ({ key: m.key, context: m.context })),
+            { refresh: true },
+          );
+        }
+      }
     }, $refreshInterval * 1000);
     return () => clearInterval(timer);
   });
@@ -493,7 +614,21 @@
         <ModelExplorer {runId} />
       {/key}
     {:else if tab === 'boards'}
-      <BoardsPanel {runId} {metrics} metricOptions={metricOptions} {runState} {runInfo} />
+      {#if overviewLoaded}
+        <BoardsPanel
+          {runId}
+          {metrics}
+          metricOptions={metricOptions}
+          {runState}
+          {runInfo}
+          initialDashboards={overviewDashboards}
+          onDashboardsChange={(next) => (overviewDashboards = next)}
+          onNeedMetrics={(refs) => loadMetricsBatch(runId, refs)}
+          onNeedAllMetrics={ensureAllMetrics}
+        />
+      {:else}
+        <div class="text-center text-muted-foreground py-12">Loading boards…</div>
+      {/if}
     {:else if tab === 'config'}
       <Card>
         <div class="p-4">
@@ -511,15 +646,15 @@
       </Card>
     {:else if tab === 'histograms'}
       {#key tab}
-        <HistogramExplorer {runId} />
+        <HistogramExplorer {runId} {runState} />
       {/key}
     {:else if tab === 'pca'}
       {#key tab}
-        <PCAExplorer {runId} />
+        <PCAExplorer {runId} {runState} />
       {/key}
     {:else if tab === 'landscape'}
       {#key tab}
-        <LandscapeExplorer {runId} />
+        <LandscapeExplorer {runId} {runState} />
       {/key}
     {:else if tab === 'figures'}
       <FigureExplorer {runId} />

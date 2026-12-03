@@ -19,8 +19,17 @@
     type DashWidget,
     type RunInfo,
   } from '$lib/utils/dashboard';
-  import type { BoardsData, MetricSeries } from './boardsData';
-  import { EMPTY_BOARDS_DATA, fetchBoardsData } from './boardsData';
+  import type { BoardsData, BoardsNeed, MetricSeries } from './boardsData';
+  import {
+    ALL_PICKER_NEED,
+    EMPTY_BOARDS_DATA,
+    collectBoardMetrics,
+    collectBoardsNeed,
+    diffBoardsNeed,
+    fetchBoardsData,
+    isBoardsNeedEmpty,
+    mergeBoardsNeed,
+  } from './boardsData';
   import DashboardGrid from './DashboardGrid.svelte';
   import WidgetPickerDialog from './WidgetPickerDialog.svelte';
   import DanmakuLayer from './DanmakuLayer.svelte';
@@ -42,9 +51,27 @@
     metricOptions: MetricOption[];
     runState: string;
     runInfo?: RunInfo;
+    /** 由父页 /overview 一次带回的 dashboards 列表,传入时首屏免重复请求 /dashboards */
+    initialDashboards?: BoardItem[] | null;
+    /** dashboards 增删改后同步回父页缓存,切 tab 返回时不陈旧 */
+    onDashboardsChange?: (next: BoardItem[]) => void;
+    /** 看板切换或新增卡片需要特定指标时,通知父页按需补拉 */
+    onNeedMetrics?: (refs: MetricRef[]) => void;
+    /** 打开 WidgetPicker / 回放 / 生成默认看板时,通知父页补齐全部指标 */
+    onNeedAllMetrics?: () => void;
   }
 
-  let { runId, metrics, metricOptions, runState, runInfo }: Props = $props();
+  let {
+    runId,
+    metrics,
+    metricOptions,
+    runState,
+    runInfo,
+    initialDashboards = null,
+    onDashboardsChange,
+    onNeedMetrics,
+    onNeedAllMetrics,
+  }: Props = $props();
 
   let dashes = $state<BoardItem[]>([]);
   let activeId = $state<string | null>(null);
@@ -56,6 +83,8 @@
   let error = $state('');
 
   let boardsData = $state<BoardsData>(EMPTY_BOARDS_DATA);
+  /** 记录本实例已首次拉取过的日志类型/kind/tableId,避免切板或重复开 picker 重复全量拉 */
+  let loadedNeed: BoardsNeed = {};
 
   let activeBoard = $derived(dashes.find((d) => d.id === activeId) ?? null);
 
@@ -118,22 +147,27 @@
     node.select();
   }
 
+  function applyDashboards(list: BoardItem[]) {
+    dashes = list;
+    onDashboardsChange?.(list);
+    if (dashes.length > 0) {
+      const keep = dashes.find((d) => d.id === activeId) ?? dashes[0];
+      activeId = keep.id;
+      const parsed = parseLayout(keep.layout);
+      widgets = parsed.widgets;
+      compact = parsed.compact ?? false;
+    } else {
+      activeId = null;
+      widgets = [];
+      compact = false;
+    }
+  }
+
   async function loadBoards() {
     await authReady();
     try {
       const resp = await api(`/api/v1/runs/${encodeURIComponent(runId)}/dashboards`);
-      dashes = await resp.json();
-      if (dashes.length > 0) {
-        const keep = dashes.find((d) => d.id === activeId) ?? dashes[0];
-        activeId = keep.id;
-        const parsed = parseLayout(keep.layout);
-        widgets = parsed.widgets;
-        compact = parsed.compact ?? false;
-      } else {
-        activeId = null;
-        widgets = [];
-        compact = false;
-      }
+      applyDashboards(await resp.json());
       error = '';
     } catch (e) {
       error = e instanceof Error ? e.message : 'Failed to load boards';
@@ -142,24 +176,51 @@
     }
   }
 
-  async function loadLogData(prev?: BoardsData) {
-    boardsData = await fetchBoardsData(runId, prev ?? boardsData);
+  /** 按需拉取尚未加载的日志类型(首次打开、切子看板、打开 picker、新增 table 卡) */
+  async function ensureLogData(targetNeed: BoardsNeed) {
+    const missing = diffBoardsNeed(targetNeed, loadedNeed);
+    if (isBoardsNeedEmpty(missing)) return;
+    await authReady();
+    loadedNeed = mergeBoardsNeed(loadedNeed, missing);
+    boardsData = await fetchBoardsData(runId, boardsData, missing, { incremental: false });
   }
 
-  // 组件仅在 Boards tab 激活时挂载,runId 生命周期内不变 → onMount 拉初始数据
+  /** 运行中 run 轮询:只对当前看板实际需要的日志类型做 after_step 增量拉取 */
+  async function pollLogDataIncremental() {
+    const activeNeed = collectBoardsNeed(widgets);
+    // tableIds 一旦拉过单表详情即不可变,轮询只需刷可能新增 step 的时序日志类型
+    const pollNeed: BoardsNeed = {
+      histograms: activeNeed.histograms,
+      figureKinds: activeNeed.figureKinds,
+      texts: activeNeed.texts,
+      media: activeNeed.media,
+    };
+    if (isBoardsNeedEmpty(pollNeed)) return;
+    boardsData = await fetchBoardsData(runId, boardsData, pollNeed, { incremental: true });
+  }
+
+  // 组件仅在 Boards tab 激活时挂载,runId 生命周期内不变 → onMount 先确定看板 layout,再只拉所需类型
   onMount(() => {
-    loadBoards();
-    loadLogData(EMPTY_BOARDS_DATA);
+    const init = async () => {
+      if (initialDashboards !== null) {
+        applyDashboards(initialDashboards);
+        loading = false;
+      } else {
+        await loadBoards();
+      }
+      const need = collectBoardsNeed(widgets);
+      await ensureLogData(need);
+    };
+    init();
     // 弹幕:attach 拉历史 + 按当前模式起轮询;卸载时停表清空(与 runId 生命周期一致)
     danmakuStore.attach(runId);
     return () => danmakuStore.detach();
   });
 
-  // 运行中 run:按全局刷新间隔拉新 hist/figure/text/table/media(line 走 run 页轮询)。
-  // 定时器+网络请求属于 effect 的合法用途(外部副作用),随 runState/间隔变化重建。
+  // 运行中 run:按全局刷新间隔对当前看板用到的日志类型做增量轮询(line 走 run 页轮询)。
   $effect(() => {
     if (runState !== 'running' || $refreshInterval <= 0) return;
-    const timer = setInterval(() => loadLogData(), $refreshInterval * 1000);
+    const timer = setInterval(() => pollLogDataIncremental(), $refreshInterval * 1000);
     return () => clearInterval(timer);
   });
 
@@ -211,6 +272,7 @@
   });
 
   function startReplay() {
+    onNeedAllMetrics?.();
     if (!stepRange) return;
     replayActive = true;
     replayPlaying = true;
@@ -277,7 +339,10 @@
     if (!id) return;
     const layout = serializeLayout({ version: 3, widgets: widgetsToSave, compact });
     const d = dashes.find((x) => x.id === id);
-    if (d) d.layout = layout;
+    if (d) {
+      d.layout = layout;
+      onDashboardsChange?.([...dashes]);
+    }
     saveChain = saveChain.then(async () => {
       try {
         await api(`/api/v1/dashboards/${id}`, {
@@ -301,10 +366,14 @@
     if (id === activeId) return;
     editing = false;
     activeId = id;
-    const d = dashes.find((x) => x.id === id);
+    const d = dashes.find((x) => d.id === id);
     const parsed = parseLayout(d?.layout);
     widgets = parsed.widgets;
     compact = parsed.compact ?? false;
+    // 切换子看板时按需补拉该板独有的指标与日志类型
+    const metricRefs = collectBoardMetrics(parsed.widgets);
+    if (metricRefs.length > 0) onNeedMetrics?.(metricRefs);
+    ensureLogData(collectBoardsNeed(parsed.widgets));
   }
 
   async function deleteBoard(board: BoardItem) {
@@ -313,12 +382,18 @@
       await api(`/api/v1/dashboards/${board.id}`, { method: 'DELETE' });
       const idx = dashes.findIndex((d) => d.id === board.id);
       dashes = dashes.filter((d) => d.id !== board.id);
+      onDashboardsChange?.(dashes);
       const next = dashes[Math.min(idx, dashes.length - 1)];
       activeId = next?.id ?? null;
       const parsed = next ? parseLayout(next.layout) : null;
       widgets = parsed?.widgets ?? [];
       compact = parsed?.compact ?? false;
       if (activeId === null) editing = false;
+      else {
+        const metricRefs = collectBoardMetrics(widgets);
+        if (metricRefs.length > 0) onNeedMetrics?.(metricRefs);
+        ensureLogData(collectBoardsNeed(widgets));
+      }
     } catch (e) {
       error = e instanceof Error ? e.message : 'Failed to delete board';
     }
@@ -346,6 +421,7 @@
         body: JSON.stringify({ title: t }),
       });
       d.title = t;
+      onDashboardsChange?.([...dashes]);
     } catch (e) {
       error = e instanceof Error ? e.message : 'Failed to rename board';
     }
@@ -358,10 +434,15 @@
   function openAdd() {
     pickerEdit = null;
     pickerOpen = true;
+    // 打开卡片选择器时再补齐全部可选指标与轻量日志元数据(tables 用 include_data=false)
+    onNeedAllMetrics?.();
+    ensureLogData(ALL_PICKER_NEED);
   }
   function openEditContent(widget: DashWidget) {
     pickerEdit = widget;
     pickerOpen = true;
+    onNeedAllMetrics?.();
+    ensureLogData(ALL_PICKER_NEED);
   }
 
   async function onPickerConfirm(type: DashWidget['type'], content: Record<string, unknown>) {
@@ -371,6 +452,7 @@
       widgets = next;
       pickerEdit = null;
       saveLayout(next);
+      ensureLogData(collectBoardsNeed(next));
       return;
     }
     const size = defaultSize(type);
@@ -378,9 +460,12 @@
     const next = [...widgets, widget];
     widgets = next;
     saveLayout(next);
+    // 新增 table 卡时按需拉该表完整 data
+    ensureLogData(collectBoardsNeed(next));
   }
 
   function generateDefault() {
+    onNeedAllMetrics?.();
     if (metricOptions.length === 0) return;
     const refs: MetricRef[] = metricOptions.map((m) => ({ key: m.key, context: m.context }));
     widgets = defaultWidgets(refs);
