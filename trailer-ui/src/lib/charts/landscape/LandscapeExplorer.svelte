@@ -6,8 +6,8 @@
   import type { LandscapeFigureRow, LandscapeGroup } from './landscape';
   import type { MetricRef } from '$lib/utils/explore';
 
-  interface Props { runId: string; }
-  let { runId }: Props = $props();
+  interface Props { runId: string; runState?: string; }
+  let { runId, runState = '' }: Props = $props();
 
   let rows = $state<LandscapeFigureRow[]>([]);
   let groups = $state<LandscapeGroup[]>([]);
@@ -25,7 +25,9 @@
   async function loadLandscapes(refresh = false) {
     if (!refresh) loading = true;
     try {
-      const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/figures`);
+      const after = refresh && rows.length > 0 ? Math.max(...rows.map((r) => r.step)) : undefined;
+      const qs = after !== undefined ? `kinds=landscape&after_step=${after}` : 'kinds=landscape';
+      const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/figures?${qs}`);
       if (resp.ok) {
         const all = await resp.json();
         const lsRows: LandscapeFigureRow[] = all.filter((f: any) => f.kind === 'landscape');
@@ -33,7 +35,7 @@
           rows = lsRows;
           hidden = new Set();
           groups = groupLandscapeFigures(rows);
-        } else if (lsRows.length !== rows.length) {
+        } else if (lsRows.length > 0) {
           // 仅在真正出现新帧时才更新——避免 5s 轮询替换数组身份引发全链路无意义重算
           const seen = new Set(rows.map((r) => `${r.name}:${r.step}`));
           const merged = [...rows];
@@ -51,9 +53,9 @@
 
   $effect(() => { if (runId) loadLandscapes(); });
 
-  // 运行中 run 实时刷新：按全局 refreshInterval 轮询增量合并新 step
+  // 仅运行中 run 实时刷新(终态 run 不再每 5s 空转重拉)
   $effect(() => {
-    if (!runId || $refreshInterval <= 0) return;
+    if (!runId || $refreshInterval <= 0 || (runState && runState !== 'running')) return;
     const timer = setInterval(() => loadLandscapes(true), $refreshInterval * 1000);
     return () => clearInterval(timer);
   });

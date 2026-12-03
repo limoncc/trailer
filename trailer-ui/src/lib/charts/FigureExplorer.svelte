@@ -24,7 +24,7 @@
     error = '';
     try {
       if (!runId) return;
-      const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/figures`);
+      const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/figures?kinds=png,g2`);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       // 防御过滤：只渲染 png/g2，避免 pca/model 等其他 kind 串到 Figures tab
       figures = (await resp.json()).filter((f: any) => f.kind === 'png' || f.kind === 'g2');

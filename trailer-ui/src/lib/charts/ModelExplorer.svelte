@@ -13,7 +13,7 @@
     loading = true;
     error = '';
     try {
-      const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/figures`);
+      const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/figures?kinds=model`);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const all = await resp.json();
       models = all.filter((f: any) => f.kind === 'model');

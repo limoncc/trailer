@@ -122,7 +122,8 @@
 
   async function load() {
     loading = true;
-    const resp = await api('/api/v1/runs?limit=1000');
+    // Explore 仅需 config 与 summary(散点/平行坐标/指标选择器),省略庞大的 env 硬件快照
+    const resp = await api('/api/v1/runs?limit=1000&include_env=false');
     if (resp.ok) {
       runs = await resp.json();
       runStates = new Map(runs.map((r) => [r.run_id, r.state]));
@@ -149,6 +150,12 @@
   async function poll() {
     const ids = [...selectedRuns];
     if (ids.length === 0) return;
+    // 所有选中 run 均已进入已知终态(非 running)时跳过无意义的 5s 轮询
+    const hasPotentialLive = ids.some((id) => {
+      const st = runStates.get(id);
+      return !st || st === 'running';
+    });
+    if (!hasPotentialLive) return;
     // ① 轻量刷 run 状态(不轮询 /runs:payload 含全量 config 太重)
     try {
       const resp = await api(`/api/v1/runs/states?run_ids=${encodeURIComponent(ids.join(','))}`);

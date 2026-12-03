@@ -6,8 +6,8 @@
   import type { PcaFigureRow, PcaGroup } from '$lib/pca/pcaTypes';
   import type { MetricRef } from '$lib/utils/explore';
 
-  interface Props { runId: string; }
-  let { runId }: Props = $props();
+  interface Props { runId: string; runState?: string; }
+  let { runId, runState = '' }: Props = $props();
 
   let rows = $state<PcaFigureRow[]>([]);
   let groups = $state<PcaGroup[]>([]);
@@ -25,14 +25,17 @@
   async function loadPca(refresh = false) {
     if (!refresh) loading = true;
     try {
-      const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/figures`);
+      const after = refresh && rows.length > 0 ? Math.max(...rows.map((r) => r.step)) : undefined;
+      const qs = after !== undefined ? `kinds=pca&after_step=${after}` : 'kinds=pca';
+      const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/figures?${qs}`);
       if (resp.ok) {
         const all = await resp.json();
         const pcaRows = all.filter((f: any) => f.kind === 'pca');
         if (!refresh) {
           rows = pcaRows;
           hidden = new Set();
-        } else {
+          groups = groupPcaFigures(rows);
+        } else if (pcaRows.length > 0) {
           // 增量合并新 step（按 name:step 去重），保留已有数据避免重置用户选中
           const seen = new Set(rows.map((r) => `${r.name}:${r.step}`));
           const merged = [...rows];
@@ -41,8 +44,8 @@
             if (!seen.has(key)) { merged.push(r); seen.add(key); }
           }
           rows = merged;
+          groups = groupPcaFigures(rows);
         }
-        groups = groupPcaFigures(rows);
       }
     } catch {}
     loading = false;
@@ -50,9 +53,9 @@
 
   $effect(() => { if (runId) loadPca(); });
 
-  // 运行中 run 实时刷新：按全局 refreshInterval 轮询增量合并新 step
+  // 仅运行中 run 实时刷新(终态 run 不再每 5s 空转重拉)
   $effect(() => {
-    if (!runId || $refreshInterval <= 0) return;
+    if (!runId || $refreshInterval <= 0 || (runState && runState !== 'running')) return;
     const timer = setInterval(() => loadPca(true), $refreshInterval * 1000);
     return () => clearInterval(timer);
   });
