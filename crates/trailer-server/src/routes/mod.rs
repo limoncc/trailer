@@ -70,7 +70,9 @@ impl LttbCache {
     /// 仍会返回含已删点的降采样曲线。
     pub fn invalidate_run(&mut self, run_id: &str) {
         let prefix = format!("{}|", run_id);
-        self.data.retain(|k, _| !k.starts_with(&prefix));
+        let batch_prefix = format!("batch|{}|", run_id);
+        self.data
+            .retain(|k, _| !k.starts_with(&prefix) && !k.starts_with(&batch_prefix));
     }
 }
 
@@ -142,6 +144,10 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/v1/tags", axum::routing::get(list_tags_handler))
         .route("/api/v1/runs/{id}/last_step", axum::routing::get(last_step))
+        .route(
+            "/api/v1/runs/{id}/overview",
+            axum::routing::get(get_run_overview),
+        )
         .route(
             "/api/v1/runs/{id}/texts",
             axum::routing::get(query_texts).post(upload_text),
@@ -312,7 +318,42 @@ pub struct MetricsQueryParams {
 pub struct HistogramQueryParams {
     pub key: Option<String>,
     pub context: Option<String>,
+    pub after_step: Option<i64>,
     pub token: Option<String>,
+}
+
+/// RFC 7232 弱比较:检查请求头 If-None-Match 是否命中当前 ETag。
+fn etag_matches(headers: &axum::http::HeaderMap, etag: &str) -> bool {
+    let Some(raw) = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let target = etag.trim_start_matches("W/");
+    raw.split(',').map(str::trim).any(|cand| {
+        cand == "*" || cand == etag || cand.trim_start_matches("W/") == target
+    })
+}
+
+fn json_with_etag<T: Serialize>(etag: &str, body: T) -> axum::response::Response {
+    let mut headers = axum::http::HeaderMap::new();
+    if let Ok(v) = axum::http::HeaderValue::from_str(etag) {
+        headers.insert(axum::http::header::ETAG, v);
+    }
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-cache"),
+    );
+    (headers, Json(body)).into_response()
+}
+
+fn not_modified_with_etag(etag: &str) -> axum::response::Response {
+    let mut headers = axum::http::HeaderMap::new();
+    if let Ok(v) = axum::http::HeaderValue::from_str(etag) {
+        headers.insert(axum::http::header::ETAG, v);
+    }
+    (StatusCode::NOT_MODIFIED, headers).into_response()
 }
 
 pub async fn query_metrics(
@@ -325,38 +366,54 @@ pub async fn query_metrics(
     {
         return status.into_response();
     }
-    let max_points = params.max_points.unwrap_or(1000);
+    let max_points = params.max_points.unwrap_or(1000).max(2);
     let is_incremental = params.after_step.is_some();
 
-    // 新鲜度指纹:缓存键并入 last_step——run 有新数据即换键,下一次轮询
-    // (5s)立刻看到新曲线,不再受 TTL 拖累。实时盯训练是核心场景:此前
-    // ingest 不失效缓存,远程训练与本地直写 sqlite 两种实时视图都最长
-    // 30s 停在旧曲线。MAX(step) 走 (run_id,…,step) 索引,毫秒级,远便宜
-    // 于 LTTB 冷查询;None(空 run)也参与键,truncate 后键变化同样即时生效。
-    let freshness = match state.store.get_max_step(&params.run_id).await {
-        Ok(s) => s.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
-        Err(_) => "err".into(), // 探测失败退回纯 TTL 行为(键稳定即命中)
-    };
-
-    // Build cache key (skip cache for incremental queries)
-    let cache_key = if !is_incremental {
-        Some(format!(
+    // 增量查询跳过 get_max_step 和 LttbCache;非增量查询用 max_step 生成缓存键与弱 ETag
+    let (cache_key, etag) = if !is_incremental {
+        let freshness = match state.store.get_max_step(&params.run_id).await {
+            Ok(s) => s.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+            Err(_) => "err".into(),
+        };
+        let ck = format!(
             "{}|{}|{}|{}|{}",
             params.run_id,
             params.key.as_deref().unwrap_or(""),
             params.context.as_deref().unwrap_or(""),
             max_points,
             freshness
-        ))
+        );
+        let et = if freshness != "err" {
+            Some(format!(
+                "W/\"m-{}-{}-{}-{}-{}\"",
+                params.run_id,
+                params.key.as_deref().unwrap_or(""),
+                params.context.as_deref().unwrap_or(""),
+                max_points,
+                freshness
+            ))
+        } else {
+            None
+        };
+        (Some(ck), et)
     } else {
-        None
+        (None, None)
     };
+
+    if let Some(ref et) = etag {
+        if etag_matches(&headers, et) {
+            return not_modified_with_etag(et);
+        }
+    }
 
     // Check cache
     if let Some(ref key) = cache_key {
         let cache = state.lttb_cache.lock().await;
         if let Some(cached) = cache.get(key) {
-            return Json(cached).into_response();
+            return match etag {
+                Some(ref et) => json_with_etag(et, cached),
+                None => Json(cached).into_response(),
+            };
         }
     }
 
@@ -426,7 +483,10 @@ pub async fn query_metrics(
                 cache.set(key.clone(), result.clone());
             }
 
-            Json(result).into_response()
+            match etag {
+                Some(ref et) => json_with_etag(et, result),
+                None => Json(result).into_response(),
+            }
         }
         Err(e) => internal_error(e, "query_metrics").into_response(),
     };
@@ -447,17 +507,57 @@ pub async fn batch_query_metrics(
     Query(share): Query<ShareQuery>,
     Json(body): Json<BatchQueryRequest>,
 ) -> impl IntoResponse {
-    // 校验所有去重 run_id 的只读访问
+    // 对 run_id 去重后再鉴权:20 runs × 10 metrics 从 200 次鉴权降为 20 次
+    let mut checked_runs = std::collections::HashSet::new();
     for params in &body.queries {
-        if let Err(status) =
-            require_run_read(&state, &params.run_id, &headers, share.token.as_deref()).await
-        {
-            return status.into_response();
+        if checked_runs.insert(params.run_id.as_str()) {
+            if let Err(status) =
+                require_run_read(&state, &params.run_id, &headers, share.token.as_deref()).await
+            {
+                return status.into_response();
+            }
         }
     }
-    let mut results = Vec::new();
+
+    // 同一批次内对相同 run_id 只查一次 max_step,供 LttbCache 新鲜度键复用
+    let mut freshness_by_run: HashMap<String, String> = HashMap::new();
+    let mut results = Vec::with_capacity(body.queries.len());
     for params in &body.queries {
-        let max_points = params.max_points.unwrap_or(1000);
+        let max_points = params.max_points.unwrap_or(1000).max(2);
+        let cache_key = if params.after_step.is_none() && params.ema_alpha.is_none() {
+            let freshness = match freshness_by_run.get(&params.run_id) {
+                Some(f) => f.clone(),
+                None => {
+                    let f = match state.store.get_max_step(&params.run_id).await {
+                        Ok(s) => s.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+                        Err(_) => "err".into(),
+                    };
+                    freshness_by_run.insert(params.run_id.clone(), f.clone());
+                    f
+                }
+            };
+            Some(format!(
+                "batch|{}|{}|{}|{}|{}",
+                params.run_id,
+                params.key.as_deref().unwrap_or(""),
+                params.context.as_deref().unwrap_or(""),
+                max_points,
+                freshness
+            ))
+        } else {
+            None
+        };
+
+        if let Some(ref ck) = cache_key {
+            let cache = state.lttb_cache.lock().await;
+            if let Some(mut cached) = cache.get(ck) {
+                if let Some(item) = cached.pop() {
+                    results.push(item);
+                    continue;
+                }
+            }
+        }
+
         let q = MetricQuery {
             run_id: Some(params.run_id.clone()),
             key: params.key.clone(),
@@ -467,30 +567,42 @@ pub async fn batch_query_metrics(
             downsample: true,
         };
         if let Ok(rows) = state.store.query_metrics(&q).await {
-            // 保留 (step, wall_time, value) 三元组,供 LTTB 采样后回填 wall_time
+            // 保留 (step, wall_time, value) 三元组,O(1) 哈希表回填 wall_time
             let triples: Vec<(f64, f64, f64)> = rows
                 .iter()
                 .map(|r| (r.step as f64, r.wall_time, r.value))
                 .collect();
+            let wt_map: HashMap<i64, f64> =
+                triples.iter().map(|t| (t.0 as i64, t.1)).collect();
             let mut points: Vec<(f64, f64)> = triples.iter().map(|t| (t.0, t.2)).collect();
             if let Some(alpha) = params.ema_alpha {
                 points = apply_ema(&points, alpha);
             }
-            let sampled = lttb(&points, max_points);
-            results.push(serde_json::json!({
+            let sampled = if points.len() <= max_points || points.len() < 2 {
+                points
+            } else {
+                lttb(&points, max_points)
+            };
+            let item = serde_json::json!({
                 "run_id": params.run_id,
                 "key": params.key,
                 "context": params.context,
                 "points": sampled.iter().enumerate().map(|(i, (x, y))| {
-                    let wt = triples.iter().find(|t| (t.0 - *x).abs() < 0.5).map(|t| t.1).unwrap_or(0.0);
-                    let mut m = serde_json::Map::new();
-                    m.insert("step".into(), serde_json::json!(*x as i64));
-                    m.insert("wall_time".into(), serde_json::json!(wt));
-                    m.insert("value".into(), serde_json::json!(*y));
-                    m.insert("idx".into(), serde_json::json!(i));
-                    serde_json::Value::Object(m)
+                    let step = *x as i64;
+                    let wt = wt_map.get(&step).copied().unwrap_or(0.0);
+                    serde_json::json!({
+                        "step": step,
+                        "wall_time": wt,
+                        "value": *y,
+                        "idx": i,
+                    })
                 }).collect::<Vec<_>>(),
-            }));
+            });
+            if let Some(ref ck) = cache_key {
+                let mut cache = state.lttb_cache.lock().await;
+                cache.set(ck.clone(), vec![item.clone()]);
+            }
+            results.push(item);
         }
     }
     Json(results).into_response()
@@ -556,18 +668,13 @@ pub async fn query_texts(
         return status.into_response();
     }
     let name = params.name.unwrap_or_else(|| "".into());
+    let limit = params.limit.unwrap_or(100).max(0) as usize;
     match state
         .store
-        .query_texts(&run_id, &name, params.after_step)
+        .query_texts_limited(&run_id, &name, params.after_step, Some(limit))
         .await
     {
-        Ok(rows) => {
-            let limited: Vec<_> = rows
-                .into_iter()
-                .take(params.limit.unwrap_or(100) as usize)
-                .collect();
-            Json(limited).into_response()
-        }
+        Ok(rows) => Json(rows).into_response(),
         Err(e) => internal_error(e, "query_texts").into_response(),
     }
 }
@@ -713,6 +820,10 @@ pub struct ListRunsParams {
     pub tags: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    /// 可选字段裁剪: "lite" 跳过 summary/config/env(供侧边栏、首页统计等轻量列表使用)
+    pub fields: Option<String>,
+    /// 是否携带 env(默认 true;Explore 看板传 false 省略庞大硬件/环境变量快照)
+    pub include_env: Option<bool>,
 }
 
 /// 匿名共享访问:只读 handler 从 URL `?token=` 提取 share token。
@@ -904,26 +1015,16 @@ pub async fn list_runs(
 
     let expr_str = params.expr.clone();
     let name_filter = params.name.clone();
+    let is_lite = params.fields.as_deref() == Some("lite");
+    let include_env = !is_lite && params.include_env.unwrap_or(true);
+    let need_summary = !is_lite || expr_str.as_deref().is_some_and(|e| !e.is_empty());
     match state.store.list_runs(&filter).await {
         Ok(mut runs) => {
             // 跨项目过滤(内存)
             if let Some(ref projects) = projects {
                 runs.retain(|r| projects.contains(&r.project));
             }
-            // 提前取 summary,供 metric.* 表达式过滤使用
-            let run_ids: Vec<String> = runs.iter().map(|r| r.run_id.clone()).collect();
-            let summaries = state.store.get_summary(&run_ids).await.unwrap_or_default();
-            let mut summary_lookup: HashMap<String, HashMap<String, f64>> = HashMap::new();
-            for s in &summaries {
-                if let Some(last) = s.last {
-                    let key = format!("{}/{}", s.key, s.context);
-                    summary_lookup
-                        .entry(s.run_id.clone())
-                        .or_default()
-                        .insert(key, last);
-                }
-            }
-            // Apply name substring filter in-memory
+            // Apply name substring filter in-memory before summary lookup
             if let Some(ref name) = name_filter {
                 let lower = name.to_lowercase();
                 runs.retain(|r| {
@@ -931,11 +1032,31 @@ pub async fn list_runs(
                     n.contains(&lower)
                 });
             }
+            // 按需查 summary(lite 模式无 expr 时直接跳过)
+            let summaries = if need_summary && !runs.is_empty() {
+                let run_ids: Vec<String> = runs.iter().map(|r| r.run_id.clone()).collect();
+                state.store.get_summary(&run_ids).await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            // O(S) 按 run_id 分组,替代逐 run O(R*S) 线性扫描
+            let mut summary_by_run: HashMap<String, Vec<&trailer_core::domain::SummaryRow>> =
+                HashMap::new();
+            for s in &summaries {
+                summary_by_run.entry(s.run_id.clone()).or_default().push(s);
+            }
             // Apply expression filter in-memory(支持 config.X / metric.X 等)
             if let Some(ref expr) = expr_str {
                 if !expr.is_empty() {
                     runs.retain(|r| {
-                        let sm = summary_lookup.get(&r.run_id).cloned().unwrap_or_default();
+                        let mut sm = HashMap::new();
+                        if let Some(rows) = summary_by_run.get(&r.run_id) {
+                            for s in rows {
+                                if let Some(last) = s.last {
+                                    sm.insert(format!("{}/{}", s.key, s.context), last);
+                                }
+                            }
+                        }
                         trailer_core::expr::eval_run_filter_with_summary(r, expr, &sm)
                     });
                 }
@@ -945,18 +1066,22 @@ pub async fn list_runs(
                 .into_iter()
                 .map(|r| {
                     let mut summary = HashMap::new();
-                    for s in summaries.iter().filter(|s| s.run_id == r.run_id) {
-                        let key = format!("{}/{}", s.key, s.context);
-                        summary.insert(
-                            key,
-                            serde_json::json!({
-                                "last": s.last,
-                                "best": s.best,
-                                "best_step": s.best_step,
-                                "min": s.min_val,
-                                "max": s.max_val,
-                            }),
-                        );
+                    if !is_lite {
+                        if let Some(rows) = summary_by_run.get(&r.run_id) {
+                            for s in rows {
+                                let key = format!("{}/{}", s.key, s.context);
+                                summary.insert(
+                                    key,
+                                    serde_json::json!({
+                                        "last": s.last,
+                                        "best": s.best,
+                                        "best_step": s.best_step,
+                                        "min": s.min_val,
+                                        "max": s.max_val,
+                                    }),
+                                );
+                            }
+                        }
                     }
                     RunListItem {
                         run_id: r.run_id,
@@ -965,8 +1090,16 @@ pub async fn list_runs(
                         project: r.project,
                         created_at: r.created_at,
                         sweep_id: r.sweep_id.clone(),
-                        config: r.config.clone(),
-                        env: r.env.clone(),
+                        config: if is_lite {
+                            serde_json::json!({})
+                        } else {
+                            r.config.clone()
+                        },
+                        env: if include_env {
+                            r.env.clone()
+                        } else {
+                            serde_json::json!({})
+                        },
                         summary,
                         owner_id: r.owner_id,
                         tags: r.tags,
@@ -987,34 +1120,69 @@ pub async fn list_runs(
 pub struct RunStatesParams {
     /// 逗号分隔的 run_id 列表(必填)
     pub run_ids: String,
+    /// 可选匿名分享 token(支持分享视图下的单 run 轻量状态轮询)
+    pub token: Option<String>,
 }
 
 /// 轻量查询多个 run 的状态映射 `{run_id: state}`。
-/// 不走 list_runs 的 summary/config 组装, 供 compare 等只关心 state 的场景使用。
+/// 不走 list_runs 的 summary/config 组装, 供 compare/run/explore 轮询 state 使用。
 pub async fn run_states(
     State(state): State<AppState>,
     Query(params): Query<RunStatesParams>,
     headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
-    let user = match authenticate(&state, &headers).await {
-        Ok(u) => u,
-        Err(s) => return s.into_response(),
-    };
-    let mut out = HashMap::new();
-    for rid in params
+    let ids: Vec<String> = params
         .run_ids
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        if let Ok(Some(run)) = state.store.get_run(rid).await {
-            // 与 list_runs 一致的权限: admin 全量, 其余仅自己拥有的 run
-            if user.role == "admin" || run.owner_id == Some(user.id) {
-                out.insert(rid.to_string(), run.state);
+        .map(String::from)
+        .collect();
+    if ids.is_empty() {
+        return Json(HashMap::<String, String>::new()).into_response();
+    }
+
+    match authenticate(&state, &headers).await {
+        Ok(user) => {
+            if user.role == "admin" {
+                match state.store.get_runs_states(&ids).await {
+                    Ok(map) => Json(map).into_response(),
+                    Err(e) => internal_error(e, "run_states").into_response(),
+                }
+            } else {
+                let mut out = HashMap::new();
+                for rid in &ids {
+                    if let Ok(Some(run)) = state.store.get_run(rid).await {
+                        if run.owner_id == Some(user.id) {
+                            out.insert(rid.clone(), run.state);
+                        }
+                    }
+                }
+                Json(out).into_response()
+            }
+        }
+        Err(status) => {
+            if params.token.is_none() {
+                return status.into_response();
+            }
+            let mut authorized = Vec::new();
+            for rid in &ids {
+                if require_run_read(&state, rid, &headers, params.token.as_deref())
+                    .await
+                    .is_ok()
+                {
+                    authorized.push(rid.clone());
+                }
+            }
+            if authorized.is_empty() {
+                return status.into_response();
+            }
+            match state.store.get_runs_states(&authorized).await {
+                Ok(map) => Json(map).into_response(),
+                Err(e) => internal_error(e, "run_states").into_response(),
             }
         }
     }
-    Json(out).into_response()
 }
 
 // ─── POST /api/v1/runs/{id}/heartbeat ───
@@ -1454,11 +1622,83 @@ pub async fn stream_events(
         .into_response()
 }
 
+// ─── GET /api/v1/runs/{id}/overview ───
+
+#[derive(Serialize)]
+pub struct RunOverviewTabs {
+    pub metrics: bool,
+    pub histograms: bool,
+    pub figures: bool,
+    pub pca: bool,
+    pub landscape: bool,
+    pub model: bool,
+    pub texts: bool,
+    pub media: bool,
+    pub tables: bool,
+}
+
+#[derive(Serialize)]
+pub struct RunOverviewResponse {
+    pub tabs: RunOverviewTabs,
+    pub dashboards: Vec<RunDashboardItem>,
+}
+
+/// 轻量概览:单次请求返回所有 tab 存在性与 dashboards 列表(不读任何 body/data/bucket),
+/// 替代前端打开 /run/[id] 时的 6 个全量探测请求。
+pub async fn get_run_overview(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Query(share): Query<ShareQuery>,
+    Path(run_id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(status) = require_run_read(&state, &run_id, &headers, share.token.as_deref()).await {
+        return status.into_response();
+    }
+    let (counts_res, dashes_res) = tokio::join!(
+        state.store.get_run_tab_counts(&run_id),
+        state.store.list_run_dashboards(&run_id)
+    );
+    let counts = match counts_res {
+        Ok(c) => c,
+        Err(e) => return internal_error(e, "get_run_overview.counts").into_response(),
+    };
+    let dashes = match dashes_res {
+        Ok(d) => d.into_iter().map(dashboard_item).collect(),
+        Err(e) => return internal_error(e, "get_run_overview.dashboards").into_response(),
+    };
+    let has_figures = counts
+        .figure_kinds
+        .iter()
+        .any(|k| k != "model" && k != "pca" && k != "landscape");
+    let has_pca = counts.figure_kinds.iter().any(|k| k == "pca");
+    let has_landscape = counts.figure_kinds.iter().any(|k| k == "landscape");
+    let has_model = counts.figure_kinds.iter().any(|k| k == "model");
+
+    Json(RunOverviewResponse {
+        tabs: RunOverviewTabs {
+            metrics: counts.metrics,
+            histograms: counts.histograms,
+            figures: has_figures,
+            pca: has_pca,
+            landscape: has_landscape,
+            model: has_model,
+            texts: counts.texts,
+            media: counts.media,
+            tables: counts.tables,
+        },
+        dashboards: dashes,
+    })
+    .into_response()
+}
+
 // ─── GET /api/v1/runs/{id}/figures ───
 
 #[derive(Deserialize)]
 pub struct ListFiguresParams {
     pub name: Option<String>,
+    /// 逗号分隔的 kind 白名单(如 `png,g2` / `pca` / `landscape` / `model`)
+    pub kinds: Option<String>,
+    pub after_step: Option<i64>,
     pub token: Option<String>,
 }
 
@@ -1472,9 +1712,21 @@ pub async fn list_figures(
     {
         return status.into_response();
     }
+    let kinds_vec: Option<Vec<String>> = params.kinds.as_ref().map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(String::from)
+            .collect()
+    });
     match state
         .store
-        .query_figures(&run_id, params.name.as_deref())
+        .query_figures_filtered(
+            &run_id,
+            params.name.as_deref(),
+            kinds_vec.as_deref(),
+            params.after_step,
+        )
         .await
     {
         Ok(figs) => Json(figs).into_response(),
@@ -1496,7 +1748,12 @@ pub async fn list_histograms(
     }
     match state
         .store
-        .query_histograms(&run_id, params.key.as_deref(), params.context.as_deref())
+        .query_histograms_filtered(
+            &run_id,
+            params.key.as_deref(),
+            params.context.as_deref(),
+            params.after_step,
+        )
         .await
     {
         Ok(histograms) => Json(histograms).into_response(),
@@ -1541,6 +1798,7 @@ pub async fn upload_figure(
 #[derive(Deserialize)]
 pub struct ListMediaParams {
     pub kind: Option<String>,
+    pub after_step: Option<i64>,
     pub token: Option<String>,
 }
 
@@ -1556,7 +1814,7 @@ pub async fn list_media(
     }
     match state
         .store
-        .query_media(&run_id, params.kind.as_deref())
+        .query_media_filtered(&run_id, params.kind.as_deref(), params.after_step)
         .await
     {
         Ok(items) => Json(items).into_response(),
@@ -1647,6 +1905,10 @@ pub async fn stream_media_file(
     }
     match state.store.get_media_by_id(media_id).await {
         Ok(Some(media)) => {
+            let etag = format!("\"media-{}-{}\"", media_id, media.size);
+            if etag_matches(&headers, &etag) {
+                return not_modified_with_etag(&etag);
+            }
             let abs_path = state.artifacts_dir.join(&media.file_path);
             match tokio::fs::read(&abs_path).await {
                 Ok(bytes) => {
@@ -1661,7 +1923,19 @@ pub async fn stream_media_file(
                         "ogg" => "audio/ogg",
                         _ => "application/octet-stream",
                     };
-                    (StatusCode::OK, [("content-type", content_type)], bytes).into_response()
+                    let mut resp_headers = axum::http::HeaderMap::new();
+                    resp_headers.insert(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static(content_type),
+                    );
+                    resp_headers.insert(
+                        axum::http::header::CACHE_CONTROL,
+                        axum::http::HeaderValue::from_static("private, max-age=86400, immutable"),
+                    );
+                    if let Ok(v) = axum::http::HeaderValue::from_str(&etag) {
+                        resp_headers.insert(axum::http::header::ETAG, v);
+                    }
+                    (StatusCode::OK, resp_headers, bytes).into_response()
                 }
                 Err(e) => {
                     tracing::warn!(?e, media_id, path = %abs_path.display(), "media file not readable");
@@ -1679,6 +1953,9 @@ pub async fn stream_media_file(
 #[derive(Deserialize)]
 pub struct ListTablesParams {
     pub name: Option<String>,
+    /// 是否包含完整 data 二维矩阵(默认 true;false 仅返回元数据,按需调 /tables/{id})
+    pub include_data: Option<bool>,
+    pub after_step: Option<i64>,
     pub token: Option<String>,
 }
 
@@ -1692,9 +1969,15 @@ pub async fn list_tables(
     {
         return status.into_response();
     }
+    let include_data = params.include_data.unwrap_or(true);
     match state
         .store
-        .query_tables(&run_id, params.name.as_deref())
+        .query_tables_filtered(
+            &run_id,
+            params.name.as_deref(),
+            include_data,
+            params.after_step,
+        )
         .await
     {
         Ok(items) => Json(items).into_response(),
@@ -3277,7 +3560,14 @@ mod tests {
                 axum::routing::post(batch_query_metrics),
             )
             .route("/api/v1/runs", post(create_run).get(list_runs))
+            .route("/api/v1/runs/states", get(run_states))
             .route("/api/v1/runs/{id}", get(get_run_detail))
+            .route("/api/v1/runs/{id}/overview", get(get_run_overview))
+            .route("/api/v1/runs/{id}/texts", get(query_texts).post(upload_text))
+            .route(
+                "/api/v1/runs/{id}/media/{media_id}/file",
+                get(stream_media_file),
+            )
             .route("/api/v1/runs/{id}/heartbeat", post(heartbeat_run))
             .route("/api/v1/runs/{id}/finish", post(finish_run))
             .route("/api/v1/runs/{id}/delete", post(delete_run_handler))
@@ -5719,5 +6009,326 @@ mod tests {
             Some(&["keepme".to_string()][..]),
             "resume must not wipe tags(set_run_tags 与 upsert 分离的动机)"
         );
+    }
+
+    #[tokio::test]
+    async fn board_network_optimization_endpoints_and_etag() {
+        let (app, store) = test_app_with_store().await;
+        // 直接带 config/env 创建 run(upsert_run 冲突时设计上只更新 state/heartbeat_at)
+        let token = {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"admin"}"#))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            json["token"].as_str().unwrap().to_string()
+        };
+        let auth = format!("Bearer {}", token);
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/runs")
+                    .header("content-type", "application/json")
+                    .header("authorization", &auth)
+                    .body(Body::from(
+                        serde_json::json!({
+                            "run_id": "r_netopt",
+                            "project": "p_netopt",
+                            "name": "net-run",
+                            "config": {"lr": 0.001},
+                            "env": {"hardware": {"gpus": [{"name": "A100"}]}}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        store
+            .insert_metrics(&[
+                trailer_core::domain::MetricRow {
+                    run_id: "r_netopt".into(),
+                    step: 1,
+                    wall_time: 1001.0,
+                    key: "loss".into(),
+                    context: "train".into(),
+                    value: 0.9,
+                },
+                trailer_core::domain::MetricRow {
+                    run_id: "r_netopt".into(),
+                    step: 2,
+                    wall_time: 1002.0,
+                    key: "loss".into(),
+                    context: "train".into(),
+                    value: 0.4,
+                },
+            ])
+            .await
+            .unwrap();
+        store
+            .upsert_summary(&[trailer_core::domain::SummaryRow {
+                run_id: "r_netopt".into(),
+                key: "loss".into(),
+                context: "train".into(),
+                last: Some(0.4),
+                best: Some(0.4),
+                best_step: Some(2),
+                min_val: Some(0.4),
+                max_val: Some(0.9),
+                user_val: None,
+            }])
+            .await
+            .unwrap();
+        store
+            .insert_figure(&FigureRow {
+                run_id: "r_netopt".into(),
+                step: 1,
+                name: "f1".into(),
+                kind: "png".into(),
+                body: "b64png".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .insert_figure(&FigureRow {
+                run_id: "r_netopt".into(),
+                step: 2,
+                name: "p1".into(),
+                kind: "pca".into(),
+                body: "{}".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .insert_table(&TableRow {
+                id: None,
+                run_id: "r_netopt".into(),
+                step: 1,
+                name: "t1".into(),
+                columns: vec!["a".into()],
+                data: serde_json::json!([[42], [99]]),
+                row_count: 2,
+                created_at: 1001.0,
+            })
+            .await
+            .unwrap();
+        store
+            .insert_run_dashboard(&RunDashboardRow {
+                id: None,
+                run_id: "r_netopt".into(),
+                title: "B1".into(),
+                layout: r#"{"version":3,"widgets":[]}"#.into(),
+                created_at: 1001.0,
+                updated_at: 1001.0,
+            })
+            .await
+            .unwrap();
+
+        // 1) /overview 一次返回 tabs + dashboards
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/runs/r_netopt/overview")
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ov: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap())
+                .unwrap();
+        assert_eq!(ov["tabs"]["metrics"], true);
+        assert_eq!(ov["tabs"]["figures"], true);
+        assert_eq!(ov["tabs"]["pca"], true);
+        assert_eq!(ov["tabs"]["tables"], true);
+        assert_eq!(ov["tabs"]["histograms"], false);
+        assert_eq!(ov["dashboards"].as_array().unwrap().len(), 1);
+
+        // 2) /runs?fields=lite 省略 config/env/summary
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/runs?project=p_netopt&fields=lite")
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let runs_lite: Vec<serde_json::Value> =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap())
+                .unwrap();
+        assert_eq!(runs_lite.len(), 1);
+        assert_eq!(runs_lite[0]["config"], serde_json::json!({}));
+        assert_eq!(runs_lite[0]["env"], serde_json::json!({}));
+        assert_eq!(runs_lite[0]["summary"], serde_json::json!({}));
+
+        // 3) /runs?include_env=false 保留 config/summary,省略 env
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/runs?project=p_netopt&include_env=false")
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let runs_no_env: Vec<serde_json::Value> =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap())
+                .unwrap();
+        assert_eq!(runs_no_env[0]["config"]["lr"], 0.001);
+        assert_eq!(runs_no_env[0]["env"], serde_json::json!({}));
+        assert!(runs_no_env[0]["summary"]["loss/train"].is_object());
+
+        // 4) /figures?kinds=pca 仅返回 pca
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/runs/r_netopt/figures?kinds=pca")
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let figs: Vec<serde_json::Value> =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap())
+                .unwrap();
+        assert_eq!(figs.len(), 1);
+        assert_eq!(figs[0]["kind"], "pca");
+
+        // 5) /tables?include_data=false 不传大 data 矩阵
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/runs/r_netopt/tables?include_data=false")
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let tbls: Vec<serde_json::Value> =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap())
+                .unwrap();
+        assert_eq!(tbls.len(), 1);
+        assert_eq!(tbls[0]["row_count"], 2);
+        assert_eq!(tbls[0]["data"], serde_json::json!([]));
+
+        // 6) /metrics 返回 ETag,带 If-None-Match 命中 304 Not Modified
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/metrics?run_id=r_netopt&max_points=100")
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp
+            .headers()
+            .get(axum::http::header::ETAG)
+            .expect("metrics should return ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let resp304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/metrics?run_id=r_netopt&max_points=100")
+                    .header("authorization", &auth)
+                    .header(axum::http::header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp304.status(), StatusCode::NOT_MODIFIED);
+
+        // 7) /metrics:batch-query 缓存命中且正常返回
+        let batch_body = r#"{"queries":[{"run_id":"r_netopt","key":"loss","context":"train","max_points":100}]}"#;
+        for _ in 0..2 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/metrics:batch-query")
+                        .header("authorization", &auth)
+                        .header("content-type", "application/json")
+                        .body(Body::from(batch_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let arr: Vec<serde_json::Value> = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(arr.len(), 1);
+            assert_eq!(arr[0]["points"].as_array().unwrap().len(), 2);
+        }
+
+        // 8) /runs/states 支持批量与匿名分享 token
+        let share_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/share")
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"resource_type":"run","resource_id":"r_netopt","expires_in_days":7}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let share_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(share_resp.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        let share_tok = share_json["token"].as_str().unwrap();
+
+        let st_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/runs/states?run_ids=r_netopt&token={share_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let st_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(st_resp.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(st_json["r_netopt"], "running");
     }
 }
