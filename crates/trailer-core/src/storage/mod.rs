@@ -6,11 +6,12 @@ pub mod postgres;
 
 use crate::domain::{
     ApiToken, ArtifactMeta, DanmakuMessage, ExploreRow, FigureRow, HistogramRow, MediaRow,
-    MetricQuery, MetricRow, ReportRow, RunDashboardRow, RunFilter, RunMeta, ShareInfo, SummaryRow,
-    TableRow, TextRow, UserRow,
+    MetricQuery, MetricRow, ReportRow, RunDashboardRow, RunFilter, RunMeta, RunTabCounts,
+    ShareInfo, SummaryRow, TableRow, TextRow, UserRow,
 };
 use crate::error::StorageResult;
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Core storage abstraction — one trait, two backends (SQLite, PostgreSQL).
@@ -36,6 +37,14 @@ pub trait Storage: Send + Sync {
         key: Option<&str>,
         context: Option<&str>,
     ) -> StorageResult<Vec<HistogramRow>>;
+    /// 带增量 step 过滤的直方图查询(after_step = Some(s) 时仅返回 step > s)。
+    async fn query_histograms_filtered(
+        &self,
+        run_id: &str,
+        key: Option<&str>,
+        context: Option<&str>,
+        after_step: Option<i64>,
+    ) -> StorageResult<Vec<HistogramRow>>;
     async fn delete_histograms_for_run(&self, run_id: &str) -> StorageResult<()>;
 
     // ── Runs ──
@@ -43,6 +52,10 @@ pub trait Storage: Send + Sync {
     async fn list_runs(&self, filter: &RunFilter) -> StorageResult<Vec<RunMeta>>;
     async fn count_runs(&self, filter: &RunFilter) -> StorageResult<u64>;
     async fn get_run(&self, run_id: &str) -> StorageResult<Option<RunMeta>>;
+    /// 批量轻量查多个 run 的 state(不反序列化 config/env)。
+    async fn get_runs_states(&self, run_ids: &[String]) -> StorageResult<HashMap<String, String>>;
+    /// 轻量探测单个 run 各类数据是否存在及 figures 的去重 kind(不读 body/data/bucket)。
+    async fn get_run_tab_counts(&self, run_id: &str) -> StorageResult<RunTabCounts>;
     async fn heartbeat(&self, run_id: &str, ts: f64) -> StorageResult<()>;
     /// 设置 run 的标签(**全量替换**语义,空切片 = 清除)。
     /// 走专用 UPDATE 而非 upsert_run——SQL 后端 upsert 冲突时只更新 state/heartbeat_at,
@@ -73,6 +86,14 @@ pub trait Storage: Send + Sync {
         name: &str,
         after_step: Option<i64>,
     ) -> StorageResult<Vec<TextRow>>;
+    /// 下推 LIMIT 的文本查询(limit = None 表示不截断)。
+    async fn query_texts_limited(
+        &self,
+        run_id: &str,
+        name: &str,
+        after_step: Option<i64>,
+        limit: Option<usize>,
+    ) -> StorageResult<Vec<TextRow>>;
 
     // ── Figures ──
     async fn insert_figure(&self, fig: &FigureRow) -> StorageResult<()>;
@@ -80,6 +101,14 @@ pub trait Storage: Send + Sync {
         &self,
         run_id: &str,
         name: Option<&str>,
+    ) -> StorageResult<Vec<FigureRow>>;
+    /// 支持按 kinds 白名单与 after_step 增量的图查询。
+    async fn query_figures_filtered(
+        &self,
+        run_id: &str,
+        name: Option<&str>,
+        kinds: Option<&[String]>,
+        after_step: Option<i64>,
     ) -> StorageResult<Vec<FigureRow>>;
 
     // ── Users ──
@@ -168,11 +197,26 @@ pub trait Storage: Send + Sync {
     // ── Tables ──
     async fn insert_table(&self, table: &TableRow) -> StorageResult<i64>;
     async fn query_tables(&self, run_id: &str, name: Option<&str>) -> StorageResult<Vec<TableRow>>;
+    /// 支持 include_data=false(仅返回元数据,不读大二维矩阵)与 after_step 增量。
+    async fn query_tables_filtered(
+        &self,
+        run_id: &str,
+        name: Option<&str>,
+        include_data: bool,
+        after_step: Option<i64>,
+    ) -> StorageResult<Vec<TableRow>>;
     async fn get_table_by_id(&self, id: i64) -> StorageResult<Option<TableRow>>;
 
     // ── Media ──
     async fn insert_media(&self, media: &MediaRow) -> StorageResult<i64>;
     async fn query_media(&self, run_id: &str, kind: Option<&str>) -> StorageResult<Vec<MediaRow>>;
+    /// 支持按 kind 与 after_step 增量的媒体元数据查询。
+    async fn query_media_filtered(
+        &self,
+        run_id: &str,
+        kind: Option<&str>,
+        after_step: Option<i64>,
+    ) -> StorageResult<Vec<MediaRow>>;
     async fn get_media_by_id(&self, id: i64) -> StorageResult<Option<MediaRow>>;
 
     // ── Artifacts ──

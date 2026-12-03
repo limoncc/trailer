@@ -17,13 +17,14 @@
 
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::domain::{
     ApiToken, ArtifactMeta, DanmakuMessage, ExploreRow, FigureRow, HistogramRow, MediaRow,
-    MetricQuery, MetricRow, ReportRow, RunDashboardRow, RunFilter, RunMeta, ShareInfo, SummaryRow,
-    TableRow, TextRow, UserRow,
+    MetricQuery, MetricRow, ReportRow, RunDashboardRow, RunFilter, RunMeta, RunTabCounts,
+    ShareInfo, SummaryRow, TableRow, TextRow, UserRow,
 };
 use crate::error::{StorageError, StorageResult};
 use crate::storage::Storage;
@@ -167,6 +168,35 @@ fn is_global(name: &std::ffi::OsStr) -> bool {
     name.to_string_lossy().starts_with('_')
 }
 
+/// 目录中是否存在非 `.tmp` 的 `.json` 文件(若 `non_empty_array` 为 true,额外要求文件长度 > 2 字节以跳过截断残留的 `[]`)。
+fn dir_has_json(dir: &Path, non_empty_array: bool) -> bool {
+    if !dir.exists() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if !fname.ends_with(".json") || fname.ends_with(".tmp") {
+            continue;
+        }
+        if non_empty_array {
+            if entry.metadata().map(|m| m.len() > 2).unwrap_or(false) {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Deserialize)]
+struct FigureKindOnly {
+    kind: String,
+}
+
 #[async_trait]
 impl Storage for FileStorage {
     // ── Runs ──
@@ -248,6 +278,62 @@ impl Storage for FileStorage {
             }
         }
         Ok(None)
+    }
+
+    async fn get_runs_states(&self, run_ids: &[String]) -> StorageResult<HashMap<String, String>> {
+        if run_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let wanted: HashSet<&str> = run_ids.iter().map(|s| s.as_str()).collect();
+        let mut out = HashMap::with_capacity(wanted.len());
+        for meta in self.scan_runs().await? {
+            if wanted.contains(meta.run_id.as_str()) {
+                out.insert(meta.run_id, meta.state);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_run_tab_counts(&self, run_id: &str) -> StorageResult<RunTabCounts> {
+        let dashboards = self
+            .load_json::<RunDashboardRow>("_run_dashboards.json")
+            .await?
+            .into_iter()
+            .filter(|d| d.run_id == run_id)
+            .count() as u64;
+
+        let Some(run) = self.get_run(run_id).await? else {
+            return Ok(RunTabCounts {
+                dashboards,
+                ..Default::default()
+            });
+        };
+        let base = self.run_dir(&run.project, run_id);
+
+        let mut figure_kinds = BTreeSet::new();
+        let fig_dir = base.join("figures");
+        if fig_dir.exists() {
+            for entry in std::fs::read_dir(&fig_dir)? {
+                let entry = entry?;
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if !fname.ends_with(".json") || fname.ends_with(".tmp") {
+                    continue;
+                }
+                if let Some(meta) = self.read_json::<FigureKindOnly>(&entry.path()).await? {
+                    figure_kinds.insert(meta.kind);
+                }
+            }
+        }
+
+        Ok(RunTabCounts {
+            metrics: dir_has_json(&base.join("metrics"), true),
+            histograms: dir_has_json(&base.join("histograms"), true),
+            texts: dir_has_json(&base.join("texts"), true),
+            tables: dir_has_json(&base.join("tables"), false),
+            media: dir_has_json(&base.join("media"), false),
+            figure_kinds: figure_kinds.into_iter().collect(),
+            dashboards,
+        })
     }
 
     async fn heartbeat(&self, run_id: &str, ts: f64) -> StorageResult<()> {
@@ -380,14 +466,20 @@ impl Storage for FileStorage {
                     .read_json::<Vec<MetricRow>>(&entry.path())
                     .await?
                     .unwrap_or_default();
-                // after_step 过滤(系统指标 step 独立 hw_step, 不受过滤, 保证实时显示)
-                rows.retain(|r| {
-                    if let Some(after) = q.after_step {
-                        if r.step <= after && !r.key.starts_with("system/") {
-                            return false;
+                // after_step 过滤:普通指标 / 单 key 精确查询严格 step > after;
+                // 全 run 轮询下的系统指标(用行内未 sanitize 的 key/context 判定)保留独立 hw_step 全量可见语义
+                let single_key = q.key.is_some();
+                rows.retain(|r| match q.after_step {
+                    Some(after) => {
+                        let is_sys =
+                            r.key.starts_with("system/") || r.context.starts_with("system/");
+                        if !single_key && is_sys {
+                            true
+                        } else {
+                            r.step > after
                         }
                     }
-                    true
+                    None => true,
                 });
                 rows.sort_by(|a, b| a.step.cmp(&b.step));
                 // 每 metric 均匀采样到 q.max_points 个点(首/尾/每 k 个), 不截断历史
@@ -614,6 +706,17 @@ impl Storage for FileStorage {
         key: Option<&str>,
         context: Option<&str>,
     ) -> StorageResult<Vec<HistogramRow>> {
+        self.query_histograms_filtered(run_id, key, context, None)
+            .await
+    }
+
+    async fn query_histograms_filtered(
+        &self,
+        run_id: &str,
+        key: Option<&str>,
+        context: Option<&str>,
+        after_step: Option<i64>,
+    ) -> StorageResult<Vec<HistogramRow>> {
         let run = match self.get_run(run_id).await? {
             Some(r) => r,
             None => return Ok(Vec::new()),
@@ -629,12 +732,12 @@ impl Storage for FileStorage {
                 }
                 let (k, c) = parse_key_context(&fname);
                 if let Some(fk) = key {
-                    if &k != fk {
+                    if k != sanitize(fk) && k != fk {
                         continue;
                     }
                 }
                 if let Some(fc) = context {
-                    if &c != fc {
+                    if c != sanitize(fc) && c != fc {
                         continue;
                     }
                 }
@@ -642,7 +745,24 @@ impl Storage for FileStorage {
                     .read_json::<Vec<HistogramRow>>(&entry.path())
                     .await?
                     .unwrap_or_default();
-                out.extend(rows);
+                for h in rows {
+                    if let Some(fk) = key {
+                        if h.key != fk {
+                            continue;
+                        }
+                    }
+                    if let Some(fc) = context {
+                        if h.context != fc {
+                            continue;
+                        }
+                    }
+                    if let Some(after) = after_step {
+                        if h.step <= after {
+                            continue;
+                        }
+                    }
+                    out.push(h);
+                }
             }
         }
         out.sort_by(|a, b| a.step.cmp(&b.step));
@@ -694,10 +814,22 @@ impl Storage for FileStorage {
     }
 
     async fn get_summary(&self, run_ids: &[String]) -> StorageResult<Vec<SummaryRow>> {
+        if run_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // 单次 scan_runs 建映射,消除原先逐 run_id 调 get_run 造成的 O(R^2) 目录扫描
+        let wanted: HashSet<&str> = run_ids.iter().map(|s| s.as_str()).collect();
+        let proj_by_run: HashMap<String, String> = self
+            .scan_runs()
+            .await?
+            .into_iter()
+            .filter(|r| wanted.contains(r.run_id.as_str()))
+            .map(|r| (r.run_id, r.project))
+            .collect();
         let mut out = Vec::new();
         for rid in run_ids {
-            if let Some(run) = self.get_run(rid).await? {
-                let dir = self.run_dir(&run.project, rid).join("summary");
+            if let Some(project) = proj_by_run.get(rid) {
+                let dir = self.run_dir(project, rid).join("summary");
                 if dir.exists() {
                     for entry in std::fs::read_dir(&dir)? {
                         let entry = entry?;
@@ -748,20 +880,57 @@ impl Storage for FileStorage {
         name: &str,
         after_step: Option<i64>,
     ) -> StorageResult<Vec<TextRow>> {
+        self.query_texts_limited(run_id, name, after_step, None)
+            .await
+    }
+
+    async fn query_texts_limited(
+        &self,
+        run_id: &str,
+        name: &str,
+        after_step: Option<i64>,
+        limit: Option<usize>,
+    ) -> StorageResult<Vec<TextRow>> {
         let run = match self.get_run(run_id).await? {
             Some(r) => r,
             None => return Ok(Vec::new()),
         };
-        let path = self.texts_file(run_id, &run.project, name);
-        let rows = self
-            .read_json::<Vec<TextRow>>(&path)
-            .await?
-            .unwrap_or_default();
-        let mut out: Vec<TextRow> = rows
-            .into_iter()
-            .filter(|t| after_step.map_or(true, |a| t.step > a))
-            .collect();
+        let mut out = Vec::new();
+        if name.is_empty() {
+            // 与 SQLite/PG 对齐:name 为空时返回该 run 下全部 texts 文件
+            let dir = self.run_dir(&run.project, run_id).join("texts");
+            if dir.exists() {
+                for entry in std::fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if !fname.ends_with(".json") || fname.ends_with(".tmp") {
+                        continue;
+                    }
+                    let rows = self
+                        .read_json::<Vec<TextRow>>(&entry.path())
+                        .await?
+                        .unwrap_or_default();
+                    out.extend(
+                        rows.into_iter()
+                            .filter(|t| after_step.map_or(true, |a| t.step > a)),
+                    );
+                }
+            }
+        } else {
+            let path = self.texts_file(run_id, &run.project, name);
+            let rows = self
+                .read_json::<Vec<TextRow>>(&path)
+                .await?
+                .unwrap_or_default();
+            out.extend(
+                rows.into_iter()
+                    .filter(|t| after_step.map_or(true, |a| t.step > a)),
+            );
+        }
         out.sort_by(|a, b| a.step.cmp(&b.step));
+        if let Some(lim) = limit {
+            out.truncate(lim);
+        }
         Ok(out)
     }
 
@@ -785,11 +954,27 @@ impl Storage for FileStorage {
         run_id: &str,
         name: Option<&str>,
     ) -> StorageResult<Vec<FigureRow>> {
+        self.query_figures_filtered(run_id, name, None, None).await
+    }
+
+    async fn query_figures_filtered(
+        &self,
+        run_id: &str,
+        name: Option<&str>,
+        kinds: Option<&[String]>,
+        after_step: Option<i64>,
+    ) -> StorageResult<Vec<FigureRow>> {
+        if let Some(ks) = kinds {
+            if ks.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
         let run = match self.get_run(run_id).await? {
             Some(r) => r,
             None => return Ok(Vec::new()),
         };
         let dir = self.figures_dir(run_id, &run.project);
+        let name_sanitized = name.map(sanitize);
         let mut out = Vec::new();
         if dir.exists() {
             for entry in std::fs::read_dir(&dir)? {
@@ -798,13 +983,35 @@ impl Storage for FileStorage {
                 if !fname.ends_with(".json") || fname.ends_with(".tmp") {
                     continue;
                 }
-                let (fig_name, _) = parse_key_context(&fname);
-                if let Some(n) = name {
-                    if &fig_name != n {
+                let (fig_name, step_str) = parse_key_context(&fname);
+                if let Some(ref ns) = name_sanitized {
+                    if &fig_name != ns && name != Some(fig_name.as_str()) {
                         continue;
                     }
                 }
+                if let Some(after) = after_step {
+                    if let Ok(step_num) = step_str.parse::<i64>() {
+                        if step_num <= after {
+                            continue;
+                        }
+                    }
+                }
                 if let Some(fig) = self.read_json::<FigureRow>(&entry.path()).await? {
+                    if let Some(n) = name {
+                        if fig.name != n {
+                            continue;
+                        }
+                    }
+                    if let Some(ks) = kinds {
+                        if !ks.iter().any(|k| k == &fig.kind) {
+                            continue;
+                        }
+                    }
+                    if let Some(after) = after_step {
+                        if fig.step <= after {
+                            continue;
+                        }
+                    }
                     out.push(fig);
                 }
             }
@@ -1250,6 +1457,16 @@ impl Storage for FileStorage {
     }
 
     async fn query_tables(&self, run_id: &str, name: Option<&str>) -> StorageResult<Vec<TableRow>> {
+        self.query_tables_filtered(run_id, name, true, None).await
+    }
+
+    async fn query_tables_filtered(
+        &self,
+        run_id: &str,
+        name: Option<&str>,
+        include_data: bool,
+        after_step: Option<i64>,
+    ) -> StorageResult<Vec<TableRow>> {
         let run = match self.get_run(run_id).await? {
             Some(r) => r,
             None => return Ok(Vec::new()),
@@ -1263,11 +1480,19 @@ impl Storage for FileStorage {
                 if !fname.ends_with(".json") || fname.ends_with(".tmp") {
                     continue;
                 }
-                if let Some(t) = self.read_json::<TableRow>(&entry.path()).await? {
+                if let Some(mut t) = self.read_json::<TableRow>(&entry.path()).await? {
                     if let Some(n) = name {
-                        if &t.name != n {
+                        if t.name != n {
                             continue;
                         }
+                    }
+                    if let Some(after) = after_step {
+                        if t.step <= after {
+                            continue;
+                        }
+                    }
+                    if !include_data {
+                        t.data = serde_json::Value::Array(Vec::new());
                     }
                     out.push(t);
                 }
@@ -1318,6 +1543,15 @@ impl Storage for FileStorage {
     }
 
     async fn query_media(&self, run_id: &str, kind: Option<&str>) -> StorageResult<Vec<MediaRow>> {
+        self.query_media_filtered(run_id, kind, None).await
+    }
+
+    async fn query_media_filtered(
+        &self,
+        run_id: &str,
+        kind: Option<&str>,
+        after_step: Option<i64>,
+    ) -> StorageResult<Vec<MediaRow>> {
         let run = match self.get_run(run_id).await? {
             Some(r) => r,
             None => return Ok(Vec::new()),
@@ -1333,7 +1567,12 @@ impl Storage for FileStorage {
                 }
                 if let Some(m) = self.read_json::<MediaRow>(&entry.path()).await? {
                     if let Some(k) = kind {
-                        if &m.kind != k {
+                        if m.kind != k {
+                            continue;
+                        }
+                    }
+                    if let Some(after) = after_step {
+                        if m.step <= after {
                             continue;
                         }
                     }
