@@ -73,57 +73,73 @@ export interface AnnotationMarkOptions {
   yField: string;
   /** time 轴:x 数据转 Date(G2 time scale 只认 Date) */
   xIsTime?: boolean;
+  /** 活跃 y scale(带标签的点:引线端点经 range 空间换算,恒定占绘图区高度);
+   *  缺省/不可用 = 降级为 point labels 贴点文字(首渲染 scale 未就绪时) */
+  scale?: { y: { map(v: number): number; invert(v: number): number } };
 }
 
+/// 引线长度:绘图区(range 空间 0..1)高度的 7%;端点夹在 ≥0.03 内——
+/// 视觉长度恒定且不越出数据域(不撑大 y 坐标域)
+const LEADER_RANGE_DY = 0.07;
+const LEADER_RANGE_MIN = 0.03;
+
 /**
- * 单条标注编译为 G2 mark spec;非法(缺坐标)返回 null。
+ * 单条标注编译为 G2 marks(children 数组元素);非法(缺坐标)返回 []。
  * - lineX/lineY:MaybeTupleX/Y(data 直接给值数组),虚线细线
- * - point:data 一行 + encode.size 函数式常量——⚠️ 半径必须走 size 通道
- *   (style.r 不参与几何计算,G2 用主题默认建路径,实证教训见 LineChart 重启点注释);
- *   size 数值需 identity scale,否则被比例尺映射吞掉
+ * - point 无标签:单点
+ * - point 带标签:点 + 引线(line) + 远端文字(text)三件套——文字不压曲线;
+ *   引线端点经 y scale range 空间换算(恒定占绘图区高度 7%,且夹在域内不撑大
+ *   坐标域);scale 不可用(首渲染未就绪)时降级为 labels 贴点文字
+ * ⚠️ point 半径必须走 encode.size 函数式常量(style.r 不参与几何计算,
+ * 实证教训见 LineChart 重启点注释);size 数值需 identity scale
  */
 export function annotationToMark(
   a: ChartAnnotation,
   opts: AnnotationMarkOptions,
-): Record<string, unknown> | null {
-  const { xField, yField, xIsTime } = opts;
+): Array<Record<string, unknown>> {
+  const { xField, yField, xIsTime, scale } = opts;
+  const xv = xIsTime ? new Date(toMs(a.x ?? 0)) : a.x;
   if (a.kind === 'lineX') {
-    if (!Number.isFinite(a.x)) return null;
-    return {
-      type: 'lineX',
-      data: [xIsTime ? new Date(toMs(a.x!)) : a.x],
-      style: {
-        stroke: ANNOTATION_COLOR,
-        lineDash: [4, 3],
-        lineWidth: 1.2,
-        strokeOpacity: 0.85,
+    if (!Number.isFinite(a.x)) return [];
+    return [
+      {
+        type: 'lineX',
+        data: [xv],
+        style: {
+          stroke: ANNOTATION_COLOR,
+          lineDash: [4, 3],
+          lineWidth: 1.2,
+          strokeOpacity: 0.85,
+        },
+        animate: false,
       },
-      animate: false,
-    };
+    ];
   }
   if (a.kind === 'lineY') {
-    if (!Number.isFinite(a.y)) return null;
-    return {
-      type: 'lineY',
-      data: [a.y],
-      style: {
-        stroke: ANNOTATION_COLOR,
-        lineDash: [4, 3],
-        lineWidth: 1.2,
-        strokeOpacity: 0.85,
+    if (!Number.isFinite(a.y)) return [];
+    return [
+      {
+        type: 'lineY',
+        data: [a.y],
+        style: {
+          stroke: ANNOTATION_COLOR,
+          lineDash: [4, 3],
+          lineWidth: 1.2,
+          strokeOpacity: 0.85,
+        },
+        animate: false,
       },
-      animate: false,
-    };
+    ];
   }
   // point:选点打标签——data 一行 + encode.size 函数式常量——⚠️ 半径必须走 size 通道
   // (style.r 不参与几何计算,G2 用主题默认建路径,实证教训见 LineChart 重启点注释);
   // size 数值需 identity scale,否则被比例尺映射吞掉。
-  // label 经 labels.text 函数从 datum.tagText 取(position top + dy 上移)。
-  if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) return null;
+  if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) return [];
+  const yv = a.y as number; // Number.isFinite 非类型守卫,显式收窄
   const tagText = (a.label ?? '').trim();
-  return {
+  const dot = (withLabels: boolean): Record<string, unknown> => ({
     type: 'point',
-    data: [{ [xField]: xIsTime ? new Date(toMs(a.x!)) : a.x, [yField]: a.y, tagText }],
+    data: [{ [xField]: xv, [yField]: a.y, tagText }],
     encode: { x: xField, y: yField, size: () => 3 },
     scale: { size: { type: 'identity' } },
     style: {
@@ -132,13 +148,12 @@ export function annotationToMark(
       lineWidth: 1,
       fillOpacity: 0.75,
     },
-    ...(tagText
+    ...(withLabels
       ? {
           labels: [
             {
               text: (d: { tagText?: string }) => d.tagText ?? '',
               position: 'top',
-              // 居中于点正上方并上移,避开曲线;白色描边 halo 保证压线时可读
               textAlign: 'center',
               dy: -10,
               fontSize: 11,
@@ -153,18 +168,65 @@ export function annotationToMark(
       : {}),
     tooltip: false,
     animate: false,
-  };
+  });
+  // 无标签:单点;有标签但 scale 不可用:降级 labels 贴点(白 halo 压线可读)
+  if (!tagText || !scale?.y?.map || !scale?.y?.invert) {
+    return [dot(!!tagText)];
+  }
+  // 有标签 + scale 可用:点 + 引线 + 远端文字三件套(文字远离曲线)
+  try {
+    const ry = Number(scale.y.map(yv));
+    if (!Number.isFinite(ry)) return [dot(true)];
+    const ryLeader = Math.max(ry - LEADER_RANGE_DY, LEADER_RANGE_MIN);
+    const yLeader = Number(scale.y.invert(ryLeader));
+    if (!Number.isFinite(yLeader)) return [dot(true)];
+    return [
+      dot(false),
+      {
+        // 引线:点 → 正上方远端(端点在数据域内,不撑大坐标域)
+        type: 'line',
+        data: [
+          { [xField]: xv, [yField]: a.y },
+          { [xField]: xv, [yField]: yLeader },
+        ],
+        encode: { x: xField, y: yField },
+        style: { stroke: ANNOTATION_COLOR, lineWidth: 1, strokeOpacity: 0.85 },
+        tooltip: false,
+        animate: false,
+      },
+      {
+        // 远端文字:引线端点上方(textBaseline bottom + dy 留缝),白 halo
+        type: 'text',
+        data: [{ [xField]: xv, [yField]: yLeader, tagText }],
+        encode: { x: xField, y: yField, text: 'tagText' },
+        style: {
+          textAlign: 'center',
+          textBaseline: 'bottom',
+          dy: -6,
+          fontSize: 11,
+          fontWeight: 600,
+          fill: ANNOTATION_COLOR,
+          stroke: '#ffffff',
+          lineWidth: 3,
+          strokeLineJoin: 'round',
+        },
+        tooltip: false,
+        animate: false,
+      },
+    ];
+  } catch {
+    return [dot(true)];
+  }
 }
 
-/** 批量编译(过滤非法项) */
+/** 批量编译(过滤非法项,展平每条标注的多个 mark) */
 export function annotationsToChildren(
   annotations: ChartAnnotation[],
   opts: AnnotationMarkOptions,
 ): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
   for (const a of annotations) {
-    const mark = annotationToMark(a, opts);
-    if (mark) out.push(mark);
+    out.push(...annotationToMark(a, opts));
   }
   return out;
 }
