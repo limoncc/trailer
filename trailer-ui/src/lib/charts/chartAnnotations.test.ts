@@ -3,6 +3,7 @@ import {
   parseAnnotations,
   annotationsToChildren,
   newAnnotationId,
+  darkenHex,
   ANNOTATION_COLOR,
   type ChartAnnotation,
 } from './chartAnnotations';
@@ -38,6 +39,19 @@ describe('parseAnnotations 容错解析', () => {
       { id: 'a', kind: 'point', x: 1, y: 2, label: 'spike' },
       { id: 'b', kind: 'point', x: 3, y: 4, label: undefined },
       { id: 'c', kind: 'point', x: 5, y: 6, label: undefined },
+    ]);
+  });
+
+  it('parse 保留 series 字段(非空字符串,其余丢弃)', () => {
+    const raw = [
+      { id: 'a', kind: 'point', x: 1, y: 2, series: 'alpha' },
+      { id: 'b', kind: 'point', x: 3, y: 4, series: '' },
+      { id: 'c', kind: 'point', x: 5, y: 6, series: 42 },
+    ];
+    expect(parseAnnotations(raw)).toEqual([
+      { id: 'a', kind: 'point', x: 1, y: 2, label: undefined, series: 'alpha' },
+      { id: 'b', kind: 'point', x: 3, y: 4, label: undefined, series: undefined },
+      { id: 'c', kind: 'point', x: 5, y: 6, label: undefined, series: undefined },
     ]);
   });
 
@@ -204,5 +218,45 @@ describe('newAnnotationId', () => {
     const b = newAnnotationId();
     expect(a).toMatch(/^an_[0-9a-f]{4,}$/);
     expect(a).not.toBe(b);
+  });
+});
+
+describe('darkenHex', () => {
+  it('#rrggbb 每通道 ×0.72 并 clamp', () => {
+    expect(darkenHex('#ffffff')).toBe('#b8b8b8'); // 255*0.72=183.6→184
+    expect(darkenHex('#123456')).toBe('#0d253e');
+    expect(darkenHex('#3b82f6')).toBe('#2a5eb1'); // 59*0.72=42.48→42=0x2a;130*0.72=93.6→94=0x5e
+  });
+
+  it('#rgb 展开后加深', () => {
+    expect(darkenHex('#f00')).toBe('#b80000');
+  });
+
+  it('非 hex 原样返回(主题变量/命名色)', () => {
+    expect(darkenHex('red')).toBe('red');
+    expect(darkenHex('var(--x)')).toBe('var(--x)');
+  });
+});
+
+describe('标注系列色(colorOf + darkenHex)', () => {
+  const opts = { xField: 'step', yField: 'value' };
+
+  it('colorOf 提供系列色:点/引线/文字统一加深,白 halo 不变', () => {
+    const scale = { y: { map: (v: number) => v, invert: (v: number) => v } };
+    const marks = annotationsToChildren(
+      [{ id: 'c', kind: 'point', x: 10, y: 0.5, label: 'best', series: 'alpha' }],
+      { ...opts, scale, colorOf: () => '#3b82f6' },
+    );
+    const [dot, leader, text] = marks as Array<Record<string, any>>;
+    expect(dot.style.fill).toBe(darkenHex('#3b82f6'));
+    expect(dot.style.stroke).toBe(darkenHex('#3b82f6'));
+    expect(leader.style.stroke).toBe(darkenHex('#3b82f6'));
+    expect(text.style.fill).toBe(darkenHex('#3b82f6'));
+    expect(text.style.stroke).toBe('#ffffff');
+  });
+
+  it('无 colorOf:兜底 ANNOTATION_COLOR 加深', () => {
+    const [dot] = annotationsToChildren([{ id: 'c', kind: 'point', x: 10, y: 0.5 }], opts) as Array<Record<string, any>>;
+    expect(dot.style.fill).toBe(darkenHex(ANNOTATION_COLOR));
   });
 });
