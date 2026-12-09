@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isActiveRunState } from '$lib/utils/runMeta';
   import HistogramCard from './HistogramCard.svelte';
   import { refreshInterval } from '$lib/refresh.svelte';
   import type { HistogramPoint } from './HistogramChart.svelte';
@@ -104,7 +105,7 @@
 
   // 仅运行中 run 实时刷新(终态 run 不再每 5s 空转重拉)
   $effect(() => {
-    if (!runId || $refreshInterval <= 0 || (runState && runState !== 'running')) return;
+    if (!runId || $refreshInterval <= 0 || (runState && !isActiveRunState(runState))) return;
     const timer = setInterval(() => loadHistograms(true), $refreshInterval * 1000);
     return () => clearInterval(timer);
   });

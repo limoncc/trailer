@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isActiveRunState } from '$lib/utils/runMeta';
   import { page } from '$app/state';
   import ExperimentTable from '$lib/components/ExperimentTable.svelte';
   import ActivityChart from '$lib/charts/ActivityChart.svelte';
@@ -19,7 +20,7 @@
 
     const runs = runsResp?.ok ? await runsResp.json() : [];
     const reports = reportsResp?.ok ? await reportsResp.json() : [];
-    stats = { runs: runs.length, activeRuns: runs.filter((r: any) => r.state === 'running').length, reports: reports.length };
+    stats = { runs: runs.length, activeRuns: runs.filter((r: any) => isActiveRunState(r.state)).length, reports: reports.length };
 
     const act: Record<string, number> = {};
     for (const r of runs) {

@@ -37,3 +37,10 @@ export async function fetchRunMeta(runId: string): Promise<RunMetaInfo | null> {
     return null;
   }
 }
+
+/** 活跃 run 状态判断:running + resuming(resume="auto" attach 后等待首个新 log
+ *  的过渡态——旧数据是重启前残留,首个 log 落定截断/续写后转 running)。
+ *  轮询门/实时刷新门统一走这里,新增活跃状态只改此一处。 */
+export function isActiveRunState(state: string | undefined | null): boolean {
+  return state === 'running' || state === 'resuming';
+}

@@ -215,6 +215,7 @@ class Tracker:
         self._pending_restart_marker = False
         self._resume_last_step: int | None = None  # 探测到的旧数据末步
         self._resume_dynamic_truncate = False       # auto 家族:首个重跑 log 时截断
+        self._resume_pending_sent = False           # remote:attach 时已置 resuming 过渡态
         self._restart_resolved = False
         self._restart_lock = threading.Lock()
 
@@ -248,7 +249,12 @@ class Tracker:
         # - from_step = 截断续训(显式 opt-in):删除该 run 中 step > from_step 的旧数据后
         #   再续训,对应"从 checkpoint 重新训练"想要干净曲线的场景。
         # 探测失败(如 server 瞬断)按全新 run 继续,不阻塞训练启动。
-        if resume_from or resume_auto or resume_must or (isinstance(resume, str) and bool(resume)):
+        # ⚠️ 顺序:probe/must 校验 → create_run upsert → resume attach(置 resuming)。
+        # create_run 的 upsert 会把 state 拉回 running,必须发生在 pending 置位**之前**,
+        # 否则 attach 的 resuming 会被立即覆盖(实测)。
+        resume_family = resume_from or resume_auto or resume_must or (isinstance(resume, str) and bool(resume))
+        last = None
+        if resume_family:
             if from_step is not None and from_step < 0:
                 raise ValueError(f"from_step must be >= 0, got {from_step}")
             last = self._probe_last_step(self.run_id)
@@ -256,19 +262,6 @@ class Tracker:
                 raise ValueError(
                     f"resume='must': run '{self.run_id}' not found in project '{project}'"
                 )
-            if last is not None:
-                self._resume_continue(from_step)
-                last = self._probe_last_step(self.run_id)
-                self._step = (last or 0) + 1
-                self._pending_restart_marker = True
-                self._resume_last_step = last or 0
-                # auto 家族且未显式 from_step:截断延迟到首个重跑 log(动态截断);
-                # 显式 from_step 已在 _resume_continue 立即截断,无需重复
-                self._resume_dynamic_truncate = (
-                    (resume_auto or resume_must) and from_step is None
-                )
-            else:
-                self._step = 0  # 全新 run:按既有身份新建(auto 不截断不删除)
 
         # Create run entry in the database
         try:
@@ -288,6 +281,25 @@ class Tracker:
                 _ur.urlopen(req, timeout=5)
         except Exception:
             pass  # Non-fatal — run will exist after first flush
+
+        if resume_family:
+            if last is not None:
+                # pending:动态截断 armed 时旧数据待首个新 log 判定 → remote 置
+                # "resuming" 过渡态;显式 from_step 截断点已确定 → 直接 running
+                pend = (resume_auto or resume_must) and from_step is None
+                self._resume_continue(from_step, pending=pend)
+                self._resume_pending_sent = pend and self._mode == "remote"
+                last = self._probe_last_step(self.run_id)
+                self._step = (last or 0) + 1
+                self._pending_restart_marker = True
+                self._resume_last_step = last or 0
+                # auto 家族且未显式 from_step:截断延迟到首个重跑 log(动态截断);
+                # 显式 from_step 已在 _resume_continue 立即截断,无需重复
+                self._resume_dynamic_truncate = (
+                    (resume_auto or resume_must) and from_step is None
+                )
+            else:
+                self._step = 0  # 全新 run:按既有身份新建(auto 不截断不删除)
 
         self._buffer = RingBuffer(maxlen=100_000)
         self._lock = threading.Lock()
@@ -349,13 +361,20 @@ class Tracker:
                 return None
         return None  # mock mode
 
-    def _resume_continue(self, from_step):
+    def _resume_continue(self, from_step, pending: bool = False):
         """续写已存在的 run:remote 先 POST /resume(状态回 running + 可选截断);
-        local 可选截断(truncate_run_after 自带 SummaryTap 重置)。"""
+        local 可选截断(truncate_run_after 自带 SummaryTap 重置)。
+
+        pending=True(resume="auto" 且未显式 from_step):旧数据要等首个新 log
+        才能判定截断还是续写 → remote 置 state="resuming"(UI 明示旧点是重启前
+        残留;心跳超时照常判 crashed)。local 模式无服务端,状态不经此路径。
+        """
         if self._mode == "remote":
             import urllib.request as _req
             try:
                 body = {} if from_step is None else {"from_step": int(from_step)}
+                if pending and from_step is None:
+                    body["pending"] = True
                 req = _req.Request(
                     f"{self._host.rstrip('/')}/api/v1/runs/{self.run_id}/resume",
                     data=json.dumps(body).encode(),
@@ -518,6 +537,7 @@ class Tracker:
         if probed is None:
             return  # 非 resume 场景(防御)
         marker_step = probed + 1
+        pending_cleared = False
         if (
             step <= probed
             and self._resume_dynamic_truncate
@@ -534,12 +554,27 @@ class Tracker:
                         method="POST",
                     )
                     _ur.urlopen(req, timeout=10)
+                    pending_cleared = True  # 带 from_step 的 resume → running
                 else:
                     self._backend._rust.truncate_run_after(self.run_id, int(step) - 1)
                 self._step = step + 1  # 后续无显式 step 的 log 从重写点自然接续
                 marker_step = step
             except Exception as e:
                 print(f"Trailer: dynamic truncate on rewrite failed: {e}")
+        # attach 时置过 resuming 过渡态且未被截断路径清除(续写/截断失败):
+        # 语义已落定 → resuming 回 running(挂了的心跳看护后续照常判 crashed)
+        if self._mode == "remote" and self._resume_pending_sent and not pending_cleared:
+            try:
+                import urllib.request as _ur
+                req = _ur.Request(
+                    f"{self._host.rstrip('/')}/api/v1/runs/{self.run_id}/resume",
+                    data=b"{}",
+                    headers=self._auth_headers(),
+                    method="POST",
+                )
+                _ur.urlopen(req, timeout=10)
+            except Exception as e:
+                print(f"Trailer: clear resume pending failed: {e}")
         try:
             self.log({"meta/restart": 1}, step=marker_step)
         except Exception:

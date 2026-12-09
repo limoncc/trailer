@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isActiveRunState } from '$lib/utils/runMeta';
   // ─── Explore 对比看板:装配 ExploreCtx/展平指标 + 网格接线 + 配置编辑器挂载 ───
   // state 全在 ExploreWorkspace(唯一持有者);本组件只做 $derived 装配与回调上抛。
   import DashboardGrid from './boards/DashboardGrid.svelte';
@@ -43,7 +44,7 @@
     },
     colorValueOf,
     colorOfValue: (cv) => colors.get(cv) ?? chartPalette()?.[0] ?? PALETTE[0],
-    isRunning: (runId) => runStates.get(runId) === 'running',
+    isRunning: (runId) => isActiveRunState(runStates.get(runId)),
     series,
   });
 

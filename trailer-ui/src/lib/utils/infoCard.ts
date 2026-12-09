@@ -99,6 +99,8 @@ export function statusFromRunState(state: string): string {
   switch (state) {
     case 'running':
       return 'in progress';
+    case 'resuming':
+      return 'resuming (waiting for new data)';
     case 'finished':
       return 'finished';
     case 'crashed':

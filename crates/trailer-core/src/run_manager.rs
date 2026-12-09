@@ -94,13 +94,18 @@ impl RunManager {
         Ok(())
     }
 
-    /// Check all running runs for heartbeat timeout
+    /// Check all running/resuming runs for heartbeat timeout
+    /// (resuming = resume="auto" attach 后等待首个新 log 的过渡态,
+    ///  同样受心跳看护——attach 后进程再死必须诚实转 crashed)
     pub async fn check_timeouts(&self) -> StorageResult<usize> {
-        let filter = crate::domain::RunFilter {
-            state: Some("running".into()),
-            ..Default::default()
-        };
-        let runs = self.store.list_runs(&filter).await?;
+        let mut runs = Vec::new();
+        for state in ["running", "resuming"] {
+            let filter = crate::domain::RunFilter {
+                state: Some(state.into()),
+                ..Default::default()
+            };
+            runs.extend(self.store.list_runs(&filter).await?);
+        }
         let now = now_ts();
         let mut crashed_count = 0;
 
@@ -203,6 +208,32 @@ mod tests {
 
         let run = mgr.store.get_run("r4").await.unwrap().unwrap();
         assert_eq!(run.state, "crashed");
+    }
+
+    #[tokio::test]
+    async fn resuming_run_timeout_marks_crashed() {
+        // resume="auto" attach 的 resuming 过渡态与 running 同受心跳看护:
+        // attach 后进程再死(areal 反复崩溃)必须诚实转 crashed,不能永远挂着
+        let mgr = setup().await;
+        let mut run = test_run("r_resuming");
+        run.state = "resuming".into();
+        run.heartbeat_at = Some(now_ts() - 10.0); // timeout is 2s
+        mgr.register_run(run).await.unwrap();
+
+        let crashed = mgr.check_timeouts().await.unwrap();
+        assert_eq!(crashed, 1);
+        let run = mgr.store.get_run("r_resuming").await.unwrap().unwrap();
+        assert_eq!(run.state, "crashed");
+    }
+
+    #[tokio::test]
+    async fn resuming_run_with_fresh_heartbeat_not_crashed() {
+        let mgr = setup().await;
+        let mut run = test_run("r_resuming_alive");
+        run.state = "resuming".into();
+        run.heartbeat_at = Some(now_ts());
+        mgr.register_run(run).await.unwrap();
+        assert_eq!(mgr.check_timeouts().await.unwrap(), 0);
     }
 
     #[tokio::test]

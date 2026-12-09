@@ -289,6 +289,7 @@
   function stateColor(state: string): string {
     switch (state) {
       case 'running': return 'bg-green-100 text-green-800 dark:bg-green-900/50 dark:text-green-400';
+      case 'resuming': return 'bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-400';
       case 'finished': return 'bg-gray-100 text-gray-800 dark:bg-gray-800 dark:text-gray-300';
       case 'crashed': return 'bg-red-100 text-red-800 dark:bg-red-900/50 dark:text-red-400';
       default: return 'bg-gray-100 text-gray-800';
@@ -354,6 +355,7 @@ tracker.finish()</code></pre>
           <option value="running">Running</option>
           <option value="finished">Finished</option>
           <option value="crashed">Crashed</option>
+          <option value="resuming">Resuming</option>
           <option value="archived">Archived</option>
         </select>
 

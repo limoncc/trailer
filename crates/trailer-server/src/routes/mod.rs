@@ -1458,9 +1458,14 @@ pub async fn delete_project_handler(
 /// POST /runs/{id}/resume 请求体(全部可选,旧客户端可不带 body):
 /// - `from_step`: 截断续训 —— 删除该 run 中 step > from_step 的全部时序数据后再续训。
 ///   对应"从 checkpoint(from_step 步) 重新训练"场景,避免 51..84 等旧区间与新数据重叠。
+/// - `pending`: 重启中过渡态 —— resume="auto" attach 时旧数据待首个新 log 判定
+///   (动态截断在此刻才发生):置 state="resuming",UI 明示"旧数据是重启前残留";
+///   SDK 在首个 log 落定(截断/续写)后再发一次无 pending 的 resume 回 running。
+///   该窗口内心跳超时照常判 crashed(areal 反复崩溃时不会永远挂着 running)。
 #[derive(Deserialize)]
 pub struct ResumeRequest {
     pub from_step: Option<i64>,
+    pub pending: Option<bool>,
 }
 
 pub async fn resume_run(
@@ -1474,8 +1479,14 @@ pub async fn resume_run(
         Err(s) => return s.into_response(),
     };
 
+    // 一次性解构(Json 不可 Clone,二次 and_then 会 move 报错)
+    let (from_step, pending) = match body {
+        Some(Json(b)) => (b.from_step, b.pending.unwrap_or(false)),
+        None => (None, false),
+    };
+
     // 截断续训:删旧区间 + 清 SummaryTap 内存状态 + 清 LTTB 缓存
-    if let Some(from_step) = body.and_then(|Json(b)| b.from_step) {
+    if let Some(from_step) = from_step {
         // -1 = 清空全部(DELETE step > -1),与本地 PyO3 truncate_run_after(keep=-1)
         // 对齐:SDK resume="auto" 从 step 0 重跑时动态截断发 from_step = 0-1 = -1,
         // 按 <0 拒绝会静默回落追加语义(旧点残留,远程/本地行为分叉)
@@ -1497,7 +1508,13 @@ pub async fn resume_run(
     }
 
     let mut updated = run;
-    updated.state = "running".into();
+    // pending=true:重启意向待首个新 log 判定 → resuming 过渡态;
+    // 显式 from_step(截断点已确定)或无 pending 的常规 resume → 直接 running
+    updated.state = if pending && from_step.is_none() {
+        "resuming".into()
+    } else {
+        "running".into()
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -1505,7 +1522,7 @@ pub async fn resume_run(
     updated.heartbeat_at = Some(now);
     match state.store.upsert_run(&updated).await {
         Ok(()) => {
-            tracing::info!(run_id = %run_id, "run resumed");
+            tracing::info!(run_id = %run_id, state = %updated.state, "run resumed");
             Json(serde_json::json!({"status": "resumed"})).into_response()
         }
         Err(e) => {
@@ -3932,6 +3949,59 @@ mod tests {
         assert!(left.iter().all(|r| r.step <= 50));
         assert_eq!(store.get_max_step("r_trunc").await.unwrap(), Some(50));
         let run = store.get_run("r_trunc").await.unwrap().unwrap();
+        assert_eq!(run.state, "running");
+    }
+
+    #[tokio::test]
+    async fn resume_pending_sets_resuming_then_clears_to_running() {
+        // resume="auto" attach 置 resuming 过渡态(旧数据待首个新 log 判定截断还是
+        // 续写);语义落定后 SDK 再发一次无 pending 的 resume 回 running
+        let (app, store) = test_app_with_store().await;
+        let token = login_and_create_run(&app, "p_resuming", "r_resuming").await;
+
+        // attach:pending=true → state=resuming
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/runs/r_resuming/resume")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", token))
+            .body(Body::from(r#"{"pending": true}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let run = store.get_run("r_resuming").await.unwrap().unwrap();
+        assert_eq!(run.state, "resuming");
+
+        // 落定:无 pending(且无 from_step)→ state=running
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/runs/r_resuming/resume")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", token))
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let run = store.get_run("r_resuming").await.unwrap().unwrap();
+        assert_eq!(run.state, "running");
+    }
+
+    #[tokio::test]
+    async fn resume_with_from_step_goes_running_not_resuming() {
+        // 显式 from_step:截断点已确定,即便带 pending 也直接 running
+        // (pending && from_step 同传是旧客户端防御,语义以截断为准)
+        let (app, store) = test_app_with_store().await;
+        let token = login_and_create_run(&app, "p_resuming2", "r_resuming2").await;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/runs/r_resuming2/resume")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", token))
+            .body(Body::from(r#"{"from_step": 5, "pending": true}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let run = store.get_run("r_resuming2").await.unwrap().unwrap();
         assert_eq!(run.state, "running");
     }
 

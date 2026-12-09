@@ -326,6 +326,111 @@ class TestResumeAutoRemote:
         assert truncates == [-1], f"step=0 重跑应发 from_step=-1, got {truncates}"
         assert t._step == 1, "截断全清后步进从 1 接续"
 
+    def test_remote_attach_sends_pending_true(self, monkeypatch):
+        """attach(动态截断 armed)的 POST /resume 带 pending=true:
+        旧数据待首个新 log 判定截断还是续写 → 服务端置 resuming 过渡态。"""
+        bodies = []
+
+        def fake_urlopen(req, timeout=None):
+            url = req.full_url
+            body = getattr(req, "data", b"") or b""
+            if "/last_step" in url:
+                return _FakeResp(json.dumps({"last_step": 7}).encode())
+            if "/heartbeat" in url:
+                return _FakeResp(b"{}")
+            if "/resume" in url:
+                bodies.append(json.loads(body) if body else {})
+                return _FakeResp(b'{"status":"resumed"}')
+            if "/api/v1/runs" in url:
+                return _FakeResp(b'{"status":"ok"}')
+            raise AssertionError(f"unexpected url: {url}")
+
+        import urllib.request
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        Tracker(host=self.HOST, token="tk", project="p", name="exp1",
+                resume="auto", auto_collect=False)
+        assert bodies == [{"pending": True}]
+
+    def test_remote_legacy_resume_no_pending(self, monkeypatch):
+        """legacy resume=<run_id>(追加+覆盖语义,无歧义)不置 pending。"""
+        bodies = []
+
+        def fake_urlopen(req, timeout=None):
+            url = req.full_url
+            body = getattr(req, "data", b"") or b""
+            if "/last_step" in url:
+                return _FakeResp(json.dumps({"last_step": 7}).encode())
+            if "/heartbeat" in url:
+                return _FakeResp(b"{}")
+            if "/resume" in url:
+                bodies.append(json.loads(body) if body else {})
+                return _FakeResp(b'{"status":"resumed"}')
+            if "/api/v1/runs" in url:
+                return _FakeResp(b'{"status":"ok"}')
+            raise AssertionError(f"unexpected url: {url}")
+
+        import urllib.request
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        Tracker(host=self.HOST, token="tk", project="p", name="exp1",
+                resume="7", auto_collect=False)
+        assert bodies == [{}]
+
+    def test_remote_first_log_append_clears_pending_to_running(self, monkeypatch):
+        """首个 log step > probed(正常续写,checkpoint 续训):语义落定 →
+        再发一次无 pending 的 resume,resuming 回 running。"""
+        bodies = []
+
+        def fake_urlopen(req, timeout=None):
+            url = req.full_url
+            body = getattr(req, "data", b"") or b""
+            if "/last_step" in url:
+                return _FakeResp(json.dumps({"last_step": 7}).encode())
+            if "/heartbeat" in url:
+                return _FakeResp(b"{}")
+            if "/resume" in url:
+                bodies.append(json.loads(body) if body else {})
+                return _FakeResp(b'{"status":"resumed"}')
+            if "/api/v1/runs" in url:
+                return _FakeResp(b'{"status":"ok"}')
+            raise AssertionError(f"unexpected url: {url}")
+
+        import urllib.request
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        t = Tracker(host=self.HOST, token="tk", project="p", name="exp1",
+                    resume="auto", auto_collect=False)
+        t.log({"loss": 1.0}, step=20)  # 20 > probed=7 → 续写
+        assert len(bodies) == 2
+        assert bodies[0] == {"pending": True}
+        assert bodies[1] == {}, "续写落定:无 pending 的 resume 清过渡态回 running"
+
+    def test_remote_first_log_truncate_sends_from_step_no_extra_clear(self, monkeypatch):
+        """首个 log step <= probed(从头重跑):发 from_step=step-1 截断——
+        带 from_step 的 resume 服务端直接回 running,无需额外 pending 清除。"""
+        bodies = []
+
+        def fake_urlopen(req, timeout=None):
+            url = req.full_url
+            body = getattr(req, "data", b"") or b""
+            if "/last_step" in url:
+                return _FakeResp(json.dumps({"last_step": 30}).encode())
+            if "/heartbeat" in url:
+                return _FakeResp(b"{}")
+            if "/resume" in url:
+                bodies.append(json.loads(body) if body else {})
+                return _FakeResp(b'{"status":"resumed"}')
+            if "/api/v1/runs" in url:
+                return _FakeResp(b'{"status":"ok"}')
+            raise AssertionError(f"unexpected url: {url}")
+
+        import urllib.request
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        t = Tracker(host=self.HOST, token="tk", project="p", name="exp1",
+                    resume="auto", auto_collect=False)
+        t.log({"loss": 1.0}, step=10)  # 10 <= 30 → 截断
+        assert len(bodies) == 2
+        assert bodies[0] == {"pending": True}
+        assert bodies[1] == {"from_step": 9}
+
     def test_remote_probe_error_treated_as_fresh(self, monkeypatch):
         """探测失败（如 server 瞬断）：warn 后按全新 run 继续，不阻塞训练启动。"""
         behavior = {
