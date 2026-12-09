@@ -24,7 +24,7 @@ describe('FigureExplorer component', () => {
   });
 
   it('is exported from charts index', async () => {
-    const charts = await import('./index.ts');
+    const charts = await import('./index');
     expect(charts.FigureExplorer).toBeDefined();
     expect(charts.G2SpecChart).toBeDefined();
   }, 20000);

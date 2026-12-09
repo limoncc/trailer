@@ -212,7 +212,7 @@ export function prepareEdges(
   collapsed: Set<string>,
 ): PreparedEdge[] {
   const visRep = (id: string): string | null => {
-    let cur = id;
+    let cur: string | null = id;
     while (cur && !isVisible(cur, nodeById, collapsed)) cur = parentId(cur);
     return cur;
   };
@@ -293,7 +293,7 @@ interface ElkShape {
   height?: number;
   layoutOptions?: Record<string, string>;
   children?: ElkShape[];
-  edges?: { id: string; sources: string[]; targets: string[]; sections?: ElkSection[] };
+  edges?: { id: string; sources: string[]; targets: string[]; sections?: ElkSection[] }[];
 }
 interface ElkSection {
   startPoint: ElkPoint;
@@ -301,7 +301,7 @@ interface ElkSection {
   bendPoints?: ElkPoint[];
 }
 
-type ElkInstance = { layout: (graph: ElkShape) => Promise<ElkShape> };
+export type ElkInstance = { layout: (graph: ElkShape) => Promise<ElkShape> };
 
 let _elk: ElkInstance | null = null;
 async function defaultElk(): Promise<ElkInstance> {

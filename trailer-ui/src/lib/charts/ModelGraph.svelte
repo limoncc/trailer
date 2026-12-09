@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import { Maximize2, ChevronsDownUp, ChevronsUpDown, ChevronDown, Network, Search, Download } from 'lucide-svelte';
-  import { layoutGraph, displayName, subLabel, ioLabel, edgeWidth, headerFitsRow, type LayoutResult } from './model/layout';
+  import { layoutGraph, displayName, subLabel, ioLabel, edgeWidth, headerFitsRow, type LayoutResult, type Spec } from './model/layout';
   import { canvasMeasure as tw, FONT_STACK } from './model/measure';
   import { ancestorsOf, enforceBudget, computeFrame, easeOutCubic } from './model/interactions';
   import { colorFor as kindColor, guessKind, KIND_LEGEND } from './model/kinds';
@@ -11,9 +11,14 @@
   import Inspector from './Inspector.svelte';
 
   interface Props {
-    spec: { meta?: any; tree?: any; edges?: any[] };
+    /** 父组件在数据就绪前可能传不完整 spec(tree 缺失),渲染与导出经 fullSpec 守卫 */
+    spec: Partial<Spec>;
   }
   let { spec }: Props = $props();
+  /** tree 就绪后的完整 spec:导出(SVG/PNG/JSON)与渲染都要求 tree 必在 */
+  const fullSpec = $derived<Spec | null>(
+    spec.tree ? { meta: spec.meta, tree: spec.tree, edges: spec.edges } : null
+  );
 
   // --- Global state ---
   let container: HTMLDivElement;
@@ -592,9 +597,9 @@
       <Button variant="outline" size="sm" onclick={() => (exportOpen = !exportOpen)}><Download class="w-3.5 h-3.5" />Export</Button>
       {#if exportOpen}
         <div class="absolute right-0 top-full mt-1 z-30 w-36 rounded-md border border-border bg-background shadow-lg py-1 text-xs">
-          <button class="w-full text-left px-3 py-1.5 hover:bg-muted/60" onclick={() => { exportOpen = false; if (layout) downloadSvg(layout, spec, darkMode); }}>SVG</button>
-          <button class="w-full text-left px-3 py-1.5 hover:bg-muted/60" onclick={() => { exportOpen = false; if (layout) downloadPng(layout, spec, darkMode); }}>PNG (2×)</button>
-          <button class="w-full text-left px-3 py-1.5 hover:bg-muted/60" onclick={() => { exportOpen = false; downloadJson(spec); }}>JSON</button>
+          <button class="w-full text-left px-3 py-1.5 hover:bg-muted/60" onclick={() => { exportOpen = false; if (layout && fullSpec) downloadSvg(layout, fullSpec, darkMode); }}>SVG</button>
+          <button class="w-full text-left px-3 py-1.5 hover:bg-muted/60" onclick={() => { exportOpen = false; if (layout && fullSpec) downloadPng(layout, fullSpec, darkMode); }}>PNG (2×)</button>
+          <button class="w-full text-left px-3 py-1.5 hover:bg-muted/60" onclick={() => { exportOpen = false; if (fullSpec) downloadJson(fullSpec); }}>JSON</button>
         </div>
       {/if}
     </div>

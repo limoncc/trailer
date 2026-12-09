@@ -151,12 +151,12 @@ const chartData = [
   { step: 40, value: 0.3 },
 ];
 
-async function mountLine(props: Record<string, unknown>) {
+async function mountLine(props: Record<string, any>) {
   const { mount, unmount, tick } = await import('svelte');
   const LineChart = (await import('./LineChart.svelte')).default;
   const target = document.createElement('div');
   document.body.appendChild(target);
-  const app = mount(LineChart, { target, props });
+  const app = mount(LineChart, { target, props: props as any });
   const { Chart } = await import('@antv/g2');
   const instance = (Chart as any).mock.results.at(-1)?.value;
   const opts = () => instance.options.mock.calls.at(-1)?.[0];

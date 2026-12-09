@@ -366,7 +366,7 @@
     if (id === activeId) return;
     editing = false;
     activeId = id;
-    const d = dashes.find((x) => d.id === id);
+    const d = dashes.find((x) => x.id === id);
     const parsed = parseLayout(d?.layout);
     widgets = parsed.widgets;
     compact = parsed.compact ?? false;

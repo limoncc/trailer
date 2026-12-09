@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { KIND_COLORS, KIND_LEGEND, colorFor, guessKind } from './kinds';
+import { KIND_COLORS, KIND_LEGEND, colorFor, guessKind, type Kind } from './kinds';
 
-const ALL_KINDS = ['embedding', 'attention', 'mlp', 'moe', 'norm', 'linear', 'conv', 'head', 'act', 'container', 'module'];
+// 白名单逐项核对(不取 Object.keys:测试本身就是"Kind 新增成员别忘了配色"的守卫)
+const ALL_KINDS: Kind[] = ['embedding', 'attention', 'mlp', 'moe', 'norm', 'linear', 'conv', 'head', 'act', 'container', 'module'];
 
 describe('KIND_COLORS', () => {
   it('covers every known kind for both themes', () => {

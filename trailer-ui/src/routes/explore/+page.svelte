@@ -110,7 +110,7 @@ import { parseLayout } from '$lib/utils/dashboard';
             tabindex="0"
             class="px-3 py-2 border-b border-border bg-muted/20 cursor-pointer hover:bg-muted/40"
             onclick={() => goto(`/explore/${e.id}`)}
-            onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); goto(`/explore/${e.id}`); } }}
+            onkeydown={(ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); goto(`/explore/${e.id}`); } }}
           >
             <div class="text-sm font-semibold truncate">{e.title}</div>
             <div class="text-xs text-muted-foreground truncate">{e.description || '—'}</div>

@@ -8,7 +8,7 @@ vi.mock('@antv/g2', () => {
 
 describe('MediaExplorer component', () => {
   it('is exported from charts index', async () => {
-    const charts = await import('./index.ts');
+    const charts = await import('./index');
     expect(charts.MediaExplorer).toBeDefined();
   }, 20000);
 

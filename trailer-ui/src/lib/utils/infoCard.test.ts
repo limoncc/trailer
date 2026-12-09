@@ -165,11 +165,11 @@ describe('trainingSeconds', () => {
   ];
 
   it('derives duration from metric wall_time span', () => {
-    expect(trainingSeconds({ item: { src: 'cost' }, metrics: wallMetrics })).toBe(3600);
+    expect(trainingSeconds({ metrics: wallMetrics })).toBe(3600);
   });
 
   it('ignores now entirely when wall_time exists', () => {
-    expect(trainingSeconds({ item: { src: 'cost' }, metrics: wallMetrics, now: 999_999_000, running: true })).toBe(3600);
+    expect(trainingSeconds({ metrics: wallMetrics, now: 999_999_000, running: true })).toBe(3600);
   });
 
   it('spans across multiple series', () => {
@@ -177,17 +177,17 @@ describe('trainingSeconds', () => {
       wallMetrics[0],
       { key: 'acc', context: 'eval', points: [{ step: 8, value: 0.9, idx: 0, wall_time: 8200 }] },
     ];
-    expect(trainingSeconds({ item: { src: 'cost' }, metrics: two })).toBe(7200);
+    expect(trainingSeconds({ metrics: two })).toBe(7200);
   });
 
   it('falls back to now/endAt when points lack wall_time', () => {
     const noWall = [{ key: 'loss', context: 'train', points: [{ step: 1, value: 1, idx: 0 }] }];
-    expect(trainingSeconds({ item: { src: 'cost' }, metrics: noWall, createdAt: 0, now: 3600_000, running: true })).toBe(3600);
-    expect(trainingSeconds({ item: { src: 'cost' }, metrics: noWall, createdAt: 0, endAt: 1800, running: false })).toBe(1800);
+    expect(trainingSeconds({ metrics: noWall, createdAt: 0, now: 3600_000, running: true })).toBe(3600);
+    expect(trainingSeconds({ metrics: noWall, createdAt: 0, endAt: 1800, running: false })).toBe(1800);
   });
 
   it('returns null with no data at all', () => {
-    expect(trainingSeconds({ item: { src: 'cost' }, metrics: [] })).toBeNull();
+    expect(trainingSeconds({ metrics: [] })).toBeNull();
   });
 });
 

@@ -195,7 +195,7 @@ export function formatCell(input: InfoCellInput): InfoCell {
         value: last ? fmtMetric(last.value) : '—',
       };
       const deltaText = delta !== null ? formatDelta(delta) : null;
-      if (deltaText) {
+      if (delta !== null && deltaText) {
         cell.delta = deltaText;
         cell.deltaUp = delta > 0;
       }

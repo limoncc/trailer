@@ -18,8 +18,8 @@ import {
 
 describe('parseLayout', () => {
   it('parses a valid v3 layout with all widget types', () => {
-    const layout = {
-      version: 3 as const,
+    const layout: DashboardLayout = {
+      version: 3,
       widgets: [
         { id: 'w1', type: 'line', metrics: [{ key: 'loss', context: '' }], w: 18, h: 10, smooth: 3 },
         { id: 'w2', type: 'hist', key: 'weights', context: 'layer0', w: 18, h: 9, step: 'latest' as const },

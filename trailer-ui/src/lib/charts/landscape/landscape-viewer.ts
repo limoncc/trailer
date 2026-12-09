@@ -86,7 +86,7 @@ export class LandscapeViewer {
     this.bgColor = opts.backgroundColor ?? SURFACE_THEME.light.bg;
     this.gridColor = opts.gridColor ?? SURFACE_THEME.light.grid;
     this.axisColor = opts.axisColor ?? SURFACE_THEME.light.axis;
-    this.wireframe = opts.wireframe ?? false;
+    this._wireframe = opts.wireframe ?? false;
     this._cmap = opts.cmap ?? 'coolwarm';
     this._scale = opts.scale ?? 'linear';
     this.onHover = opts.onHover ?? null;
@@ -170,7 +170,9 @@ export class LandscapeViewer {
       isDown = true; lastX = e.clientX; lastY = e.clientY;
       el.style.cursor = e.button === 2 ? 'move' : 'grabbing';
       this._clearHover();
-      if (el.setPointerCapture) { try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ } }
+      // mousedown 是 MouseEvent:运行时无 pointerId,setPointerCapture 抛 NotFoundError
+      // 落入 catch(现状即 no-op)。改 pointerdown 事件才能真捕获,牵动拖拽语义,此处不动
+      if (el.setPointerCapture) { try { el.setPointerCapture((e as PointerEvent).pointerId); } catch { /* ignore */ } }
     });
     el.addEventListener('contextmenu', (e) => e.preventDefault());
     const endDrag = () => { isDown = false; el.style.cursor = 'grab'; };
@@ -352,7 +354,8 @@ export class LandscapeViewer {
     arr[i0 * 3 + 1] = hOf(l);
     arr[i0 * 3 + 2] = b;
     anim.attr.needsUpdate = true;
-    anim.attr.count = i0 + 2;
+    // leafer attr 类型把 count 标成只读,但 Points 更新顶点数必须在运行时写(官方用法)
+    (anim.attr as { needsUpdate: boolean; count: number }).count = i0 + 2;
     if (p >= 1) this._ballAnim = null;
   }
 

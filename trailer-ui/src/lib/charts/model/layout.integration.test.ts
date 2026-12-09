@@ -2,10 +2,12 @@ import { describe, it, expect } from 'vitest';
 import ELK from 'elkjs/lib/elk.bundled.js';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { layoutGraph, canvasMeasure, depthOf, indexTree } from './layout';
-import type { Spec, GraphNode } from './layout';
+import { layoutGraph, depthOf, indexTree } from './layout';
+import type { Spec, GraphNode, ElkInstance } from './layout';
+import { canvasMeasure } from './measure';
 
-const elk = new ELK();
+// elkjs 的 ELK 实例与本地 ElkInstance 签名不一致,同 layout.ts defaultElk() 收窄
+const elk = new ELK() as unknown as ElkInstance;
 
 /** Load the real SDK-produced trace graph (see trailer-sdk tests). */
 async function loadFixture(): Promise<Spec> {

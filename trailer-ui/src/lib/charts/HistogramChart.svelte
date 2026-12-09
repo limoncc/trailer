@@ -203,13 +203,16 @@
   function renderTrend() {
     if (!trendChart || !trend.length) return;
     trendChart.options({
-      type: 'line', data: trend,
-      encode: { x: 'step', y: 'v', color: 'm' },
+      type: 'view', data: trend,
       scale: { color: { domain: ['mean', 'std', 'skewness'], range: [STAT_COLORS.mean, STAT_COLORS.std, STAT_COLORS.skewness] }, y: { nice: true } },
       axis: compact ? { x: false, y: false } : { x: { title: 'Step', tickCount: adaptiveTicks(trendContainer?.clientWidth ?? 400, 70, 10) }, y: { title: 'Value', labelFormatter: formatAxisTick, tickCount: 4 } },
       legend: compact ? false : { color: { title: null, position: 'top', layout: { justifyContent: 'center' } } },
       tooltip: { crosshairs: true, items: [{ field: 'v', name: 'Value', valueFormatter: FMT }] },
-      annotations: [{ type: 'lineX', data: [selectedIndex + 1], style: { stroke: '#94a3b8', lineDash: [4, 4], lineWidth: 1 } }],
+      // G2 v5 spec 无 annotations 键(此前为静默 no-op,标线从未渲染):改 children 叠加
+      children: [
+        { type: 'line', encode: { x: 'step', y: 'v', color: 'm' } },
+        { type: 'lineX', data: [selectedIndex + 1], style: { stroke: '#94a3b8', lineDash: [4, 4], lineWidth: 1 }, animate: false },
+      ],
     });
     trendChart.render();
   }
@@ -233,8 +236,9 @@
           style: { fill: EXTREME_COLORS.p5, fillOpacity: 0.15 },
           tooltip: false, legend: false,
         },
+        // G2 v5 spec 无 annotations 键(此前为静默 no-op):选中步标线改 children 叠加
+        { type: 'lineX', data: [selectedIndex + 1], style: { stroke: '#94a3b8', lineDash: [4, 4], lineWidth: 1 }, animate: false },
       ],
-      annotations: [{ type: 'lineX', data: [selectedIndex + 1], style: { stroke: '#94a3b8', lineDash: [4, 4], lineWidth: 1 } }],
     });
     extremeChart.render();
   }

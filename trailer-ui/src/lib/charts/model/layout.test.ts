@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import ELK from 'elkjs/lib/elk.bundled.js';
 import { layoutGraph, prepareEdges, edgeWidth, displayName, subLabel, headerFitsRow } from './layout';
-import type { GraphNode, Measurer } from './layout';
+import type { GraphNode, Measurer, ElkInstance } from './layout';
 
 /** Deterministic fake measurer: width tracks char count × size. */
 const measure: Measurer = (text, size) => text.length * size * 0.6;
@@ -14,7 +14,9 @@ function container(id: string, children: GraphNode[]): GraphNode {
   return { id, name: id.split('.').pop()!, class: 'Block', kind: 'container', params: { total: 30, trainable: 30, self: 0, fmt: '30' }, children };
 }
 
-const elk = new ELK();
+// elkjs 的 ELK 实例与本地 ElkInstance 签名不一致(泛型 vs 非泛型 layout),
+// 与 layout.ts defaultElk() 同款收窄转换
+const elk = new ELK() as unknown as ElkInstance;
 
 describe('layoutGraph', () => {
   it('lays sibling leaves out disjoint and ordered along the flow direction', async () => {

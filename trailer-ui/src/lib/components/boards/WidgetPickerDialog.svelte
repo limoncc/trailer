@@ -61,7 +61,7 @@
     initInfo
       ? Object.fromEntries(
           initInfo.items
-            .filter((i) => (i.src === 'config' || i.src === 'metric') && i.label)
+            .filter((i): i is Extract<InfoItem, { src: 'config' | 'metric' }> => (i.src === 'config' || i.src === 'metric') && !!i.label)
             .map((i) => [i.src === 'config' ? i.path : metricId(i), i.label ?? ''])
         )
       : {}
