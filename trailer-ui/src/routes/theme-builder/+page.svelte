@@ -34,11 +34,11 @@
   const PRESET_DARK = [...DARK_THEMES];
   const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
-  let state: ThemeState = $state({ ...DEFAULT_THEME_STATE });
+  let themeState: ThemeState = $state({ ...DEFAULT_THEME_STATE });
   let saved = $state(false);
 
   /** 当前完整生效的变量(精细 vars + chart/sidebar 增量覆盖) */
-  let mergedVars = $derived({ ...state.vars, ...resolveOverrides(state) });
+  let mergedVars = $derived({ ...themeState.vars, ...resolveOverrides(themeState) });
 
   const baseItems = Object.keys(BASE_COLORS).map((id) => ({
     id,
@@ -46,7 +46,7 @@
     swatch: BASE_COLORS[id].light.primary,
   }));
   /** Chart Color 选项:default(未激活,图表走本地缺省) + 6 预设 + custom。
-   *  用 $derived:custom 项色块跟随编辑中的 state.chartPalette 实时更新(顶层 const 只捕获初始值还会触发 state_referenced_locally) */
+   *  用 $derived:custom 项色块跟随编辑中的 themeState.chartPalette 实时更新(顶层 const 只捕获初始值还会触发 state_referenced_locally) */
   const chartItems = $derived([
     {
       id: 'default',
@@ -58,23 +58,23 @@
       label: cap(id),
       swatches: p.light.slice(0, 5),
     })),
-    { id: 'custom', label: 'Custom', swatches: (state.chartPalette?.light ?? CHART_PALETTES.antv.light).slice(0, 5) },
+    { id: 'custom', label: 'Custom', swatches: (themeState.chartPalette?.light ?? CHART_PALETTES.antv.light).slice(0, 5) },
   ]);
   const chartStyleItems = CHART_THEME_STYLES.map((id) => ({ id, label: cap(id) }));
   /** custom 色板编辑的亮/暗 tab */
   let paletteTab = $state<'light' | 'dark'>('light');
   /** 预览色块:custom 用编辑中的组,预设用其亮/暗组;未激活(空)不显示色块 */
   const previewSwatches = $derived.by(() => {
-    if (state.chartColor === 'custom') {
-      return state.isDark ? (state.chartPalette?.dark ?? []) : (state.chartPalette?.light ?? []);
+    if (themeState.chartColor === 'custom') {
+      return themeState.isDark ? (themeState.chartPalette?.dark ?? []) : (themeState.chartPalette?.light ?? []);
     }
-    const p = CHART_PALETTES[state.chartColor];
-    return state.isDark ? (p?.dark ?? []) : (p?.light ?? []);
+    const p = CHART_PALETTES[themeState.chartColor];
+    return themeState.isDark ? (p?.dark ?? []) : (p?.light ?? []);
   });
   /** Custom 编辑器当前 tab 的 10 色数组(非 custom 态为空) */
   const editingPalette = $derived.by(() => {
-    if (state.chartColor !== 'custom' || !state.chartPalette) return [] as string[];
-    return paletteTab === 'dark' ? state.chartPalette.dark : state.chartPalette.light;
+    if (themeState.chartColor !== 'custom' || !themeState.chartPalette) return [] as string[];
+    return paletteTab === 'dark' ? themeState.chartPalette.dark : themeState.chartPalette.light;
   });
   const fontItems = FONTS.map((f) => ({ id: f.id, label: f.label, family: f.family }));
   const radiusItems = RADII.map((r) => ({ id: r.label, label: r.label, value: r.value }));
@@ -85,11 +85,11 @@
   const menuAccentItems = MENU_ACCENTS.map((m) => ({ id: m, label: cap(m) }));
 
   const radiusLabel = $derived(
-    radiusItems.find((r) => Math.abs(r.value - parseFloat(state.vars.radius || '0.625')) < 0.001)?.label ?? 'Custom'
+    radiusItems.find((r) => Math.abs(r.value - parseFloat(themeState.vars.radius || '0.625')) < 0.001)?.label ?? 'Custom'
   );
 
   function apply() {
-    applyThemeState(state);
+    applyThemeState(themeState);
   }
 
   // ─── Live Preview:真实 mini 多系列折线(与全局图表同一条 themeOpts/通知链,
@@ -128,11 +128,11 @@
   function init() {
     const stored = loadThemeState();
     if (stored) {
-      state = stored;
-      if (!state.vars || Object.keys(state.vars).length === 0) state.vars = readCurrentVars();
+      themeState = stored;
+      if (!themeState.vars || Object.keys(themeState.vars).length === 0) themeState.vars = readCurrentVars();
     } else {
-      state.vars = readCurrentVars();
-      state.isDark = document.documentElement.classList.contains('dark');
+      themeState.vars = readCurrentVars();
+      themeState.isDark = document.documentElement.classList.contains('dark');
     }
     apply();
     renderPreview();
@@ -149,102 +149,102 @@
   });
 
   function selectPreset(name: string) {
-    state.theme = name;
+    themeState.theme = name;
     // 预设主题按自身明暗(CORE/染色暗底名单见 themePresets)
-    state.isDark = PRESET_DARK.includes(name);
+    themeState.isDark = PRESET_DARK.includes(name);
     const el = document.documentElement;
     el.setAttribute('data-theme', name);
-    el.classList.toggle('dark', state.isDark);
+    el.classList.toggle('dark', themeState.isDark);
     clearThemeInlineOverrides();
-    state.vars = readCurrentVars();
+    themeState.vars = readCurrentVars();
     apply();
   }
 
   function selectBaseColor(id: string) {
-    state.baseColor = id;
+    themeState.baseColor = id;
     const base = BASE_COLORS[id];
     if (base) {
-      const s = state.isDark ? base.dark : base.light;
-      state.vars = { ...state.vars, ...s };
+      const s = themeState.isDark ? base.dark : base.light;
+      themeState.vars = { ...themeState.vars, ...s };
     }
     apply();
   }
 
   function selectChart(id: string) {
-    state.chartColor = id;
+    themeState.chartColor = id;
     // 首次进 Custom:从 AntV 预设拷贝两组作起点(亮/暗独立编辑,互不影响)
-    if (id === 'custom' && !state.chartPalette) {
-      state.chartPalette = { light: [...CHART_PALETTES.antv.light], dark: [...CHART_PALETTES.antv.dark] };
+    if (id === 'custom' && !themeState.chartPalette) {
+      themeState.chartPalette = { light: [...CHART_PALETTES.antv.light], dark: [...CHART_PALETTES.antv.dark] };
     }
     apply();
   }
 
   function selectChartStyle(id: string) {
-    state.chartThemeStyle = id;
+    themeState.chartThemeStyle = id;
     apply();
   }
 
   /** Custom 色板单色编辑(即时预览) */
   function setChartPaletteColor(mode: 'light' | 'dark', i: number, hex: string) {
-    if (!state.chartPalette) return;
-    const arr = [...state.chartPalette[mode]];
+    if (!themeState.chartPalette) return;
+    const arr = [...themeState.chartPalette[mode]];
     arr[i] = hex;
-    state.chartPalette = { ...state.chartPalette, [mode]: arr };
+    themeState.chartPalette = { ...themeState.chartPalette, [mode]: arr };
     apply();
   }
 
   /** Custom 色板重置回 AntV 预设 */
   function resetChartPalette() {
-    state.chartPalette = { light: [...CHART_PALETTES.antv.light], dark: [...CHART_PALETTES.antv.dark] };
+    themeState.chartPalette = { light: [...CHART_PALETTES.antv.light], dark: [...CHART_PALETTES.antv.dark] };
     apply();
   }
 
   function selectFont(id: string) {
-    state.font = id;
+    themeState.font = id;
     apply();
   }
   function selectHeadingFont(id: string) {
-    state.headingFont = id;
+    themeState.headingFont = id;
     apply();
   }
 
   function selectRadius(label: string) {
     const r = RADII.find((x) => x.label === label);
     if (r) {
-      state.vars = { ...state.vars, radius: `${r.value}rem` };
+      themeState.vars = { ...themeState.vars, radius: `${r.value}rem` };
       apply();
     }
   }
 
   function selectMenu(id: string) {
-    state.menu = id as ThemeState['menu'];
+    themeState.menu = id as ThemeState['menu'];
     apply();
   }
   function selectMenuAccent(id: string) {
-    state.menuAccent = id as ThemeState['menuAccent'];
+    themeState.menuAccent = id as ThemeState['menuAccent'];
     apply();
   }
 
   function toggleDark() {
-    state.isDark = !state.isDark;
-    const base = BASE_COLORS[state.baseColor];
+    themeState.isDark = !themeState.isDark;
+    const base = BASE_COLORS[themeState.baseColor];
     if (base) {
-      const s = state.isDark ? base.dark : base.light;
-      state.vars = { ...state.vars, ...s };
+      const s = themeState.isDark ? base.dark : base.light;
+      themeState.vars = { ...themeState.vars, ...s };
     }
     apply();
   }
 
   function setColor(k: string, hex: string) {
-    state.vars = { ...state.vars, [k]: hex };
+    themeState.vars = { ...themeState.vars, [k]: hex };
     apply();
   }
 
   async function save() {
-    const full = { ...state, vars: mergedVars };
-    saveThemeState(state);
+    const full = { ...themeState, vars: mergedVars };
+    saveThemeState(themeState);
     localStorage.setItem('trailer_theme', 'custom');
-    saveCustomTheme({ vars: full.vars, isDark: state.isDark });
+    saveCustomTheme({ vars: full.vars, isDark: themeState.isDark });
     apply();
     try {
       await api('/api/v1/users/me/theme', {
@@ -259,12 +259,12 @@
 
   function reset() {
     const stored = localStorage.getItem('trailer_theme');
-    state = { ...DEFAULT_THEME_STATE };
+    themeState = { ...DEFAULT_THEME_STATE };
     selectPreset(stored && stored !== 'custom' ? stored : 'light');
   }
 
   function exportCss() {
-    const css = generateCss({ vars: mergedVars, isDark: state.isDark });
+    const css = generateCss({ vars: mergedVars, isDark: themeState.isDark });
     navigator.clipboard?.writeText(css);
     alert('CSS copied to clipboard');
   }
@@ -301,19 +301,19 @@
           <Picker label="Style" value="Default" selected="default" items={styleItems} onSelect={() => {}} />
           <Picker
             label="Base Color"
-            value={cap(state.baseColor)}
-            selected={state.baseColor}
+            value={cap(themeState.baseColor)}
+            selected={themeState.baseColor}
             items={baseItems}
             onSelect={selectBaseColor}
             accent="color"
           />
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 mt-2.5">
-          <Picker label="Theme" value={cap(state.theme)} selected={state.theme} items={presetItems} onSelect={selectPreset} />
+          <Picker label="Theme" value={cap(themeState.theme)} selected={themeState.theme} items={presetItems} onSelect={selectPreset} />
           <Picker
             label="Chart Color"
-            value={cap(state.chartColor)}
-            selected={state.chartColor}
+            value={cap(themeState.chartColor)}
+            selected={themeState.chartColor}
             items={chartItems}
             onSelect={selectChart}
             accent="chart"
@@ -322,8 +322,8 @@
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 mt-2.5">
           <Picker
             label="Chart Style"
-            value={cap(state.chartThemeStyle)}
-            selected={state.chartThemeStyle}
+            value={cap(themeState.chartThemeStyle)}
+            selected={themeState.chartThemeStyle}
             items={chartStyleItems}
             onSelect={selectChartStyle}
           />
@@ -331,7 +331,7 @@
             Chart Style applies once a Chart Color is selected; Academy falls back to classicDark in dark mode.
           </div>
         </div>
-        {#if state.chartColor === 'custom' && state.chartPalette}
+        {#if themeState.chartColor === 'custom' && themeState.chartPalette}
           <div class="border border-border rounded-md p-2.5 mt-2 space-y-2">
             <div class="flex items-center justify-between">
               <div class="flex gap-1">
@@ -369,16 +369,16 @@
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           <Picker
             label="Heading"
-            value={cap(state.headingFont)}
-            selected={state.headingFont}
+            value={cap(themeState.headingFont)}
+            selected={themeState.headingFont}
             items={fontItems}
             onSelect={selectHeadingFont}
             accent="font"
           />
           <Picker
             label="Font"
-            value={cap(state.font)}
-            selected={state.font}
+            value={cap(themeState.font)}
+            selected={themeState.font}
             items={fontItems}
             onSelect={selectFont}
             accent="font"
@@ -400,11 +400,11 @@
       <div class="border-t border-border pt-3">
         <div class="text-xs font-semibold text-muted-foreground uppercase mb-2">Navigation</div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          <Picker label="Menu" value={cap(state.menu)} selected={state.menu} items={menuItems} onSelect={selectMenu} />
+          <Picker label="Menu" value={cap(themeState.menu)} selected={themeState.menu} items={menuItems} onSelect={selectMenu} />
           <Picker
             label="Menu Accent"
-            value={cap(state.menuAccent)}
-            selected={state.menuAccent}
+            value={cap(themeState.menuAccent)}
+            selected={themeState.menuAccent}
             items={menuAccentItems}
             onSelect={selectMenuAccent}
           />
@@ -413,7 +413,7 @@
 
       <div class="border-t border-border pt-3 space-y-2">
         <label class="flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={state.isDark} onchange={toggleDark} class="accent-primary" />
+          <input type="checkbox" checked={themeState.isDark} onchange={toggleDark} class="accent-primary" />
           Dark mode
         </label>
         {#if saved}
@@ -444,8 +444,8 @@
       <h3 class="text-xs font-semibold text-muted-foreground mb-1">Live Preview</h3>
       <div class="border border-border rounded-lg p-4 bg-background text-foreground space-y-4">
         <div>
-          <h3 class="font-semibold text-lg">Heading — {cap(state.headingFont)}</h3>
-          <p class="text-sm text-muted-foreground">Body text — {cap(state.font)}. The quick brown fox jumps over the lazy dog.</p>
+          <h3 class="font-semibold text-lg">Heading — {cap(themeState.headingFont)}</h3>
+          <p class="text-sm text-muted-foreground">Body text — {cap(themeState.font)}. The quick brown fox jumps over the lazy dog.</p>
         </div>
         <div class="flex flex-wrap gap-2">
           <button class="px-3 py-1.5 text-xs bg-primary text-primary-foreground rounded-md">Primary</button>
