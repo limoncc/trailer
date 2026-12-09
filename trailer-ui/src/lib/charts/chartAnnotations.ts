@@ -1,11 +1,10 @@
 /**
  * LineChart 自定义标注(mark)的纯函数(与 G2 解耦,便于单测)。
  *
- * 一期三种标注(Boards/Explore 看板卡经 widget.annotations 随 layout 入库,
- * 无后端改动——run_dashboards.layout 本就是不透明 JSON):
- * - lineX:竖参考线(x 数据域值;time 轴统一存 ms)
- * - lineY:横参考线(y 数据域值)
- * - point:点标注(x+y,交互时吸附最近数据点)
+ * 核心交互 = 选点打标签:Tag 模式点击图内数据点(吸附最近点)→ 输入文字 →
+ * point 标注 + 文字标签渲染在点上,经 widget.annotations 随 layout 入库
+ * (无后端改动——run_dashboards.layout 本就是不透明 JSON)。
+ * lineX/lineY 竖/横参考线是首版遗留类型,仅保留解析与渲染兼容,UI 不再提供。
  *
  * 坐标一律存数据域值(非像素):resize/log 切换/窗口缩放后经 G2 scale 体系
  * 自动重投影;像素坐标会漂移,不可持久化。与 filter.xWindow 同语义:标注
@@ -24,6 +23,8 @@ export interface ChartAnnotation {
   x?: number;
   /** lineY/point: y 数据域值 */
   y?: number;
+  /** 点标签文字(point 类型;trim 后非空才保留) */
+  label?: string;
 }
 
 /// 新标注 id(同 newWidgetId 惯例的独立前缀)
@@ -47,10 +48,11 @@ export function parseAnnotations(raw: unknown): ChartAnnotation[] {
     const kind = r.kind as AnnotationKind;
     const x = Number(r.x);
     const y = Number(r.y);
-    if (kind === 'lineX' && Number.isFinite(x)) out.push({ id: r.id, kind, x });
-    else if (kind === 'lineY' && Number.isFinite(y)) out.push({ id: r.id, kind, y });
+    const label = typeof r.label === 'string' && r.label.trim() ? r.label.trim() : undefined;
+    if (kind === 'lineX' && Number.isFinite(x)) out.push({ id: r.id, kind, x, label });
+    else if (kind === 'lineY' && Number.isFinite(y)) out.push({ id: r.id, kind, y, label });
     else if (kind === 'point' && Number.isFinite(x) && Number.isFinite(y)) {
-      out.push({ id: r.id, kind, x, y });
+      out.push({ id: r.id, kind, x, y, label });
     }
   }
   return out;
@@ -113,11 +115,15 @@ export function annotationToMark(
       animate: false,
     };
   }
-  // point
+  // point:选点打标签——data 一行 + encode.size 函数式常量——⚠️ 半径必须走 size 通道
+  // (style.r 不参与几何计算,G2 用主题默认建路径,实证教训见 LineChart 重启点注释);
+  // size 数值需 identity scale,否则被比例尺映射吞掉。
+  // label 经 labels.text 函数从 datum.tagText 取(position top + dy 上移)。
   if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) return null;
+  const tagText = (a.label ?? '').trim();
   return {
     type: 'point',
-    data: [{ [xField]: xIsTime ? new Date(toMs(a.x!)) : a.x, [yField]: a.y }],
+    data: [{ [xField]: xIsTime ? new Date(toMs(a.x!)) : a.x, [yField]: a.y, tagText }],
     encode: { x: xField, y: yField, size: () => 3 },
     scale: { size: { type: 'identity' } },
     style: {
@@ -126,6 +132,20 @@ export function annotationToMark(
       lineWidth: 1,
       fillOpacity: 0.75,
     },
+    ...(tagText
+      ? {
+          labels: [
+            {
+              text: (d: { tagText?: string }) => d.tagText ?? '',
+              position: 'top',
+              dy: -6,
+              fontSize: 11,
+              fill: ANNOTATION_COLOR,
+              fontWeight: 600,
+            },
+          ],
+        }
+      : {}),
     tooltip: false,
     animate: false,
   };

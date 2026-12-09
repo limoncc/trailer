@@ -4,7 +4,7 @@
   import { g2Theme, onChartThemeChange, adaptiveTicks, chartPalette } from './chartTheme.svelte';
   import { filterLineData, findNearestDatum, pointKey, toNum, loadFilterState, saveFilterState } from './lineFilter';
   import type { ExcludeRange, XWindow, FilterPersistState } from './lineFilter';
-  import { annotationsToChildren, newAnnotationId, type AnnotationKind, type ChartAnnotation } from './chartAnnotations';
+  import { annotationsToChildren, newAnnotationId, type ChartAnnotation } from './chartAnnotations';
   import { splitByRestarts, unionRestartRows } from './restarts';
 
   interface DataPoint {
@@ -112,12 +112,16 @@
   /// brush 结束时间戳:其后短窗内的 click 视为拖拽副产物,防止误触发点选排除
   let lastBrushAt = 0;
   let clickExcludeTimer: ReturnType<typeof setTimeout> | null = null;
-  /// 标注模式:与 Select/Exclude 互斥(进入任一方时清另一方)。激活时点击图内
-  /// 按所选类型落一条标注;标注数据经 onAnnotationsChange 入库(widget.annotations),
-  /// 模式本身是瞬态不持久化(持久化的是标注,不是手势)
-  let annotateKind = $state<AnnotationKind | null>(null);
-  /// 标注点选延迟(同点选排除:双击序列先发 click,dblclick 短窗内取消)
-  let annotateTimer: ReturnType<typeof setTimeout> | null = null;
+  /// Tag 模式(选点打标签):与 Select/Exclude 互斥。点击图内数据点(吸附最近点)
+  /// → 弹内联输入框 → 确认后文字标签随 point 标注落点;经 onAnnotationsChange
+  /// 入库(widget.annotations),模式本身是瞬态不持久化
+  let tagMode = $state(false);
+  /// 标签点选延迟(同点选排除:双击序列先发 click,dblclick 短窗内取消)
+  let tagTimer: ReturnType<typeof setTimeout> | null = null;
+  /// 待落标签:吸附到的数据域坐标 + 输入框锚点像素坐标;editId 非空 = 改已有标签
+  let pendingPick = $state<{ ax: number; ay: number; px: number; py: number; editId?: string } | null>(null);
+  let tagText = $state('');
+  let tagInput = $state<HTMLInputElement | null>(null);
 
   /// 结构性选项(log 轴/平滑等)变化需销毁重建,确保 G2 scale 干净切换;纯数据变化走热更新
   function structKey(): string {
@@ -629,18 +633,18 @@
     requestUpdate();
   }
 
-  // ─── 点选:Exclude 模式排除最近点;标注模式按所选类型落标注。
+  // ─── 点选:Exclude 模式排除最近点;Tag 模式选点打标签。
   ///     用 plot:click(图内任意单击都触发,不必命中 1.5px 的线——
   ///     element:click 命中率过低是"点选不灵敏"的根因之一),按坐标找最近点。
   ///     延迟执行:双击序列会先发 detail=1 的 click,由 dblclick 在窗口内取消 ───
   function onPlotClick(e: any) {
-    const annotate = annotateKind;
+    const tagging = tagMode;
     const excluding = brushMode === 'exclude';
-    if (!annotate && !excluding) return;
+    if (!tagging && !excluding) return;
     // 框选拖完浏览器仍会补发 click——短窗内忽略,防框选后误排除/误标注
     if (Date.now() - lastBrushAt < 350) return;
     if (clickExcludeTimer) clearTimeout(clickExcludeTimer);
-    if (annotateTimer) clearTimeout(annotateTimer);
+    if (tagTimer) clearTimeout(tagTimer);
     const ox = e?.offsetX;
     const oy = e?.offsetY;
     if (!Number.isFinite(ox) || !Number.isFinite(oy)) return;
@@ -650,9 +654,9 @@
         applyPointExclude(ox, oy);
       }, 140);
     } else {
-      annotateTimer = setTimeout(() => {
-        annotateTimer = null;
-        addAnnotationAt(annotate!, ox, oy);
+      tagTimer = setTimeout(() => {
+        tagTimer = null;
+        pickTagAt(ox, oy);
       }, 140);
     }
   }
@@ -699,13 +703,12 @@
     } catch { /* 坐标换算失败静默,不影响图 */ }
   }
 
-  /// 标注落点:plot:click 延迟后调用。两步反演同 applyPointExclude
-  /// (coordinate.invert → scale.invert,time/log 均正确)。
-  /// 三种类型都优先吸附最近数据点(48px 阈值)——值落在 scale 域内,不撑大坐标域;
-  /// lineX/lineY 未命中(点击空白)退用原始反演值(参考线落空白处语义成立);
-  /// point 未命中不加(点标注必须落在数据上)。
-  function addAnnotationAt(kind: AnnotationKind, ox: number, oy: number) {
-    if (!chart || annotateKind !== kind || !onAnnotationsChange) return;
+  /// Tag 选点:plot:click 延迟后调用。两步反演同 applyPointExclude
+  /// (coordinate.invert → scale.invert,time/log 均正确),吸附最近数据点
+  /// (48px 阈值)——标签必须落在数据点上,点击空白不弹输入框。
+  /// 命中后只记录候选点并弹输入框,文字确认才真正落标注。
+  function pickTagAt(ox: number, oy: number) {
+    if (!chart || !tagMode || !onAnnotationsChange) return;
     try {
       const coordinate = (chart as any).getCoordinate?.();
       const scales = (chart as any).getScale?.();
@@ -718,36 +721,79 @@
       const dataX = toNum(scales.x.invert(rangeX));
       const dataY = toNum(scales.y.invert(rangeY));
       if (!Number.isFinite(dataX) || !Number.isFinite(dataY)) return;
-      let ax = dataX;
-      let ay = dataY;
-      let snapped: Record<string, unknown> | null = null;
-      if (lastPlotData.length > 0) {
-        let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
-        for (const r of lastPlotData) {
-          const rx = toNum(r[xField]);
-          const ry = Number(r[yField]);
-          if (Number.isFinite(rx)) { if (rx < xMin) xMin = rx; if (rx > xMax) xMax = rx; }
-          if (Number.isFinite(ry)) { if (ry < yMin) yMin = ry; if (ry > yMax) yMax = ry; }
-        }
-        snapped = findNearestDatum(lastPlotData, {
-          xField, yField,
-          clickX: dataX, clickY: dataY,
-          xMin, xMax, yMin, yMax,
-          plotW: plotRect.w, plotH: plotRect.h, maxPixelDist: 48,
-        });
+      if (lastPlotData.length === 0) return;
+      let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+      for (const r of lastPlotData) {
+        const rx = toNum(r[xField]);
+        const ry = Number(r[yField]);
+        if (Number.isFinite(rx)) { if (rx < xMin) xMin = rx; if (rx > xMax) xMax = rx; }
+        if (Number.isFinite(ry)) { if (ry < yMin) yMin = ry; if (ry > yMax) yMax = ry; }
       }
-      if (snapped) {
-        ax = toNum(snapped[xField]);
-        ay = Number(snapped[yField]);
-      } else if (kind === 'point') {
-        return; // 点击空白不落点标注
-      }
-      const item: ChartAnnotation =
-        kind === 'lineX' ? { id: newAnnotationId(), kind, x: ax }
-        : kind === 'lineY' ? { id: newAnnotationId(), kind, y: ay }
-        : { id: newAnnotationId(), kind, x: ax, y: ay };
-      onAnnotationsChange([...annotations, item]);
+      const snapped = findNearestDatum(lastPlotData, {
+        xField, yField,
+        clickX: dataX, clickY: dataY,
+        xMin, xMax, yMin, yMax,
+        plotW: plotRect.w, plotH: plotRect.h, maxPixelDist: 48,
+      });
+      if (!snapped) return; // 点击空白不选点
+      pendingPick = {
+        ax: toNum(snapped[xField]),
+        ay: Number(snapped[yField]),
+        px: ox,
+        py: oy,
+      };
+      tagText = '';
     } catch { /* 坐标换算失败静默,不影响图 */ }
+  }
+
+  /// 确认标签(Enter 或输入框失焦):新落点 push,editId 存在则只改 label。
+  /// 空文字 = 取消(改标签时空文字删掉 label)。
+  function commitTag() {
+    const pick = pendingPick;
+    if (!pick || !onAnnotationsChange) return;
+    const label = tagText.trim();
+    if (pick.editId) {
+      onAnnotationsChange(
+        annotations.map((a) => (a.id === pick.editId ? (label ? { ...a, label } : { ...a, label: undefined }) : a)),
+      );
+    } else {
+      if (!label) { cancelTag(); return; }
+      onAnnotationsChange([
+        ...annotations,
+        { id: newAnnotationId(), kind: 'point', x: pick.ax, y: pick.ay, label },
+      ]);
+    }
+    cancelTag();
+  }
+
+  function cancelTag() {
+    pendingPick = null;
+    tagText = '';
+    if (tagTimer) {
+      clearTimeout(tagTimer);
+      tagTimer = null;
+    }
+  }
+
+  /// 编辑已有标签(chips 点击):数据域坐标反算像素锚点(scale.map + coordinate.map),
+  /// 失败回退图区左上角;输入框预填现有文字
+  function editTag(id: string) {
+    const a = annotations.find((x) => x.id === id);
+    if (!a || a.kind !== 'point' || a.x === undefined || a.y === undefined || !onAnnotationsChange) return;
+    let px = 12;
+    let py = 12;
+    try {
+      const coordinate = (chart as any).getCoordinate?.();
+      const scales = (chart as any).getScale?.();
+      const plotRect = getPlotRect();
+      if (coordinate?.map && scales?.x?.map && scales?.y?.map && plotRect) {
+        const [mx, my] = coordinate.map([scales.x.map(a.x), scales.y.map(a.y)]);
+        px = plotRect.x + mx;
+        py = plotRect.y + my;
+      }
+    } catch { /* 回退默认锚点 */ }
+    pendingPick = { ax: a.x, ay: a.y, px, py, editId: id };
+    tagText = a.label ?? '';
   }
 
   /// 删除单条标注(chips × 按钮);空列表原样回调不发出
@@ -756,19 +802,20 @@
     onAnnotationsChange(annotations.filter((a) => a.id !== id));
   }
 
-  function cancelAnnotate() {
-    if (annotateTimer) {
-      clearTimeout(annotateTimer);
-      annotateTimer = null;
-    }
+  /// Tag 模式切换(与 Select/Exclude 互斥);模式瞬态不入库
+  function toggleTag() {
+    cancelTag();
+    tagMode = !tagMode;
+    if (tagMode) brushMode = 'none';
+    requestUpdate();
   }
 
-  /// 标注模式切换(与 Select/Exclude 互斥);模式瞬态不入库
-  function toggleAnnotate(kind: AnnotationKind) {
-    cancelAnnotate();
-    annotateKind = annotateKind === kind ? null : kind;
-    if (annotateKind) brushMode = 'none';
-    requestUpdate();
+  /// 输入框锚点:点在输入框左下方,越界/贴顶时翻转并夹紧在容器内
+  function tagInputPos(px: number, py: number): string {
+    const w = container?.clientWidth ?? 300;
+    const left = Math.max(4, Math.min(px + 6, w - 132));
+    const top = py >= 36 ? py - 32 : py + 12;
+    return `left: ${left}px; top: ${top}px;`;
   }
 
   /// plot 区域(canvas 内)原点与尺寸:遍历 G 场景找 className='plot' 的 rect。
@@ -801,7 +848,7 @@
 
   function clearXWindow() {
     cancelPointExclude();
-    cancelAnnotate();
+    cancelTag();
     if (xWindow === null) return;
     xWindow = null;
     persistFilter();
@@ -818,7 +865,7 @@
 
   function toggleSelectMode() {
     cancelPointExclude();
-    annotateKind = null;
+    tagMode = false;
     brushMode = brushMode === 'select' ? 'none' : 'select';
     persistFilter();
     requestUpdate(); // interaction 开关随 options 重建(G2 update 会销毁/注入 brush 手势)
@@ -826,7 +873,7 @@
 
   function toggleExcludeMode() {
     cancelPointExclude();
-    annotateKind = null;
+    tagMode = false;
     brushMode = brushMode === 'exclude' ? 'none' : 'exclude';
     persistFilter();
     requestUpdate();
@@ -839,12 +886,18 @@
     return String(Math.round(v * 1000) / 1000);
   }
 
-  /// 标注 chips 文案(标注模式激活时的可删除清单)
+  /// 标签 chips 文案(Tag 模式清单;有文字优先显示文字)
   function annChipLabel(a: ChartAnnotation): string {
     if (a.kind === 'lineX') return `│ ${fmtBound(a.x!)}`;
     if (a.kind === 'lineY') return `─ ${fmtBound(a.y!)}`;
-    return `● (${fmtBound(a.x!)}, ${fmtBound(a.y!)})`;
+    const label = (a.label ?? '').trim();
+    return label ? `${label} (${fmtBound(a.x!)}, ${fmtBound(a.y!)})` : `● (${fmtBound(a.x!)}, ${fmtBound(a.y!)})`;
   }
+
+  /// 输入框弹出后自动聚焦(pendingPick 变化 → DOM 就绪 → focus)
+  $effect(() => {
+    if (pendingPick) tagInput?.focus();
+  });
 
   /// G2 emitter 事件统一挂载/卸载(createChart 重建时旧实例已 destroy,只需新挂)。
   /// ?.防御:测试环境中 Chart mock 可能无 emitter 方法。
@@ -955,7 +1008,7 @@
   <div class="relative w-full">
     <div
       bind:this={container}
-      class="w-full {brushMode !== 'none' || annotateKind ? 'cursor-crosshair' : ''}"
+      class="w-full {brushMode !== 'none' || tagMode ? 'cursor-crosshair' : ''}"
       style="height: {height}px;"
       use:chartSync={{ data, markers, annotations }}
     ></div>
@@ -1027,60 +1080,60 @@
       {#if onAnnotationsChange}
         <button
           type="button"
-          class="flex items-center px-1.5 py-0.5 text-[10px] leading-none border rounded transition-colors {annotateKind === 'lineX'
+          class="flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] leading-none border rounded transition-colors {tagMode
             ? 'border-violet-500 bg-violet-500/15 text-violet-600 dark:text-violet-400'
             : 'border-border bg-background/90 text-muted-foreground hover:text-foreground'}"
-          title={annotateKind === 'lineX'
-            ? 'Marking vertical line: click the chart (snaps to nearest step)'
-            : 'Mark vertical reference line: click the chart'}
-          aria-pressed={annotateKind === 'lineX'}
-          onclick={() => toggleAnnotate('lineX')}
+          title={tagMode
+            ? 'Tagging: click a data point, type a label (Esc cancels)'
+            : 'Tag: click a data point to attach a label'}
+          aria-pressed={tagMode}
+          onclick={toggleTag}
         >
-          │
-        </button>
-        <button
-          type="button"
-          class="flex items-center px-1.5 py-0.5 text-[10px] leading-none border rounded transition-colors {annotateKind === 'lineY'
-            ? 'border-violet-500 bg-violet-500/15 text-violet-600 dark:text-violet-400'
-            : 'border-border bg-background/90 text-muted-foreground hover:text-foreground'}"
-          title={annotateKind === 'lineY'
-            ? 'Marking horizontal line: click the chart'
-            : 'Mark horizontal reference line: click the chart'}
-          aria-pressed={annotateKind === 'lineY'}
-          onclick={() => toggleAnnotate('lineY')}
-        >
-          ─
-        </button>
-        <button
-          type="button"
-          class="flex items-center px-1.5 py-0.5 text-[10px] leading-none border rounded transition-colors {annotateKind === 'point'
-            ? 'border-violet-500 bg-violet-500/15 text-violet-600 dark:text-violet-400'
-            : 'border-border bg-background/90 text-muted-foreground hover:text-foreground'}"
-          title={annotateKind === 'point'
-            ? 'Marking point: click near a data point'
-            : 'Mark point: click near a data point'}
-          aria-pressed={annotateKind === 'point'}
-          onclick={() => toggleAnnotate('point')}
-        >
-          ●
+          <span aria-hidden="true">🏷</span> Tag
         </button>
       {/if}
     </div>
-    <!-- 标注清单(仅标注模式激活时):点击 × 删除;紫色系与按钮一致 -->
-    {#if annotateKind && annotations.length > 0 && onAnnotationsChange}
+    <!-- 标签清单(仅 Tag 模式激活时):点文字改标签,点 × 删除;紫色系与按钮一致 -->
+    {#if tagMode && annotations.length > 0 && onAnnotationsChange}
       <div class="absolute top-8 right-1 z-10 flex flex-col items-end gap-1">
         {#each annotations as a (a.id)}
-          <button
-            type="button"
-            class="flex items-center gap-1 px-1.5 py-0.5 text-[10px] leading-none border border-violet-500/50 rounded bg-background/90 text-violet-600 dark:text-violet-400 hover:text-foreground transition-colors"
-            title="Remove this annotation"
-            onclick={() => removeAnnotation(a.id)}
-          >
-            {annChipLabel(a)}
-            <span aria-hidden="true">×</span>
-          </button>
+          <div class="flex items-center border border-violet-500/50 rounded bg-background/90 text-[10px] leading-none overflow-hidden">
+            <button
+              type="button"
+              class="px-1.5 py-0.5 text-violet-600 dark:text-violet-400 hover:bg-violet-500/10 transition-colors"
+              title="Edit this label"
+              onclick={() => editTag(a.id)}
+            >
+              {annChipLabel(a)}
+            </button>
+            <button
+              type="button"
+              class="px-1 py-0.5 text-muted-foreground hover:text-foreground border-l border-violet-500/30 transition-colors"
+              title="Remove this annotation"
+              onclick={() => removeAnnotation(a.id)}
+            >
+              <span aria-hidden="true">×</span>
+            </button>
+          </div>
         {/each}
       </div>
+    {/if}
+    <!-- 标签输入框(选点后弹出):Enter 确认 / Esc 取消 / 失焦确认 -->
+    {#if pendingPick}
+      <input
+        bind:this={tagInput}
+        bind:value={tagText}
+        type="text"
+        placeholder="label"
+        maxlength="60"
+        class="absolute z-20 w-32 px-1.5 py-1 text-[11px] border border-violet-500 rounded bg-background/95 text-foreground shadow-sm outline-none focus:border-violet-600"
+        style={tagInputPos(pendingPick.px, pendingPick.py)}
+        onkeydown={(ev) => {
+          if (ev.key === 'Enter') commitTag();
+          else if (ev.key === 'Escape') cancelTag();
+        }}
+        onblur={commitTag}
+      />
     {/if}
   </div>
 </div>

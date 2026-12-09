@@ -22,9 +22,22 @@ describe('parseAnnotations 容错解析', () => {
       { id: 'an_c', kind: 'point', x: 10, y: 0.8 },
     ];
     expect(parseAnnotations(raw)).toEqual([
-      { id: 'an_a', kind: 'lineX', x: 100 },
-      { id: 'an_b', kind: 'lineY', y: 0.5 },
-      { id: 'an_c', kind: 'point', x: 10, y: 0.8 },
+      { id: 'an_a', kind: 'lineX', x: 100, label: undefined },
+      { id: 'an_b', kind: 'lineY', y: 0.5, label: undefined },
+      { id: 'an_c', kind: 'point', x: 10, y: 0.8, label: undefined },
+    ]);
+  });
+
+  it('point 的 label 保留:trim 非空才存,空/纯空白/非字符串丢弃', () => {
+    const raw = [
+      { id: 'a', kind: 'point', x: 1, y: 2, label: '  spike  ' },
+      { id: 'b', kind: 'point', x: 3, y: 4, label: '   ' },
+      { id: 'c', kind: 'point', x: 5, y: 6, label: 42 },
+    ];
+    expect(parseAnnotations(raw)).toEqual([
+      { id: 'a', kind: 'point', x: 1, y: 2, label: 'spike' },
+      { id: 'b', kind: 'point', x: 3, y: 4, label: undefined },
+      { id: 'c', kind: 'point', x: 5, y: 6, label: undefined },
     ]);
   });
 
@@ -85,7 +98,7 @@ describe('annotationsToChildren 编译 G2 mark spec', () => {
     expect(mark).toMatchObject({ type: 'lineY', data: [0.25], animate: false });
   });
 
-  it('point:数据行 + encode.size 函数常量 + identity size scale(半径不走 style.r)', () => {
+  it('point:数据行(含 tagText) + encode.size 函数常量 + identity size scale(半径不走 style.r)', () => {
     const [mark] = annotationsToChildren([{ id: 'c', kind: 'point', x: 10, y: 0.5 }], opts);
     expect(mark).toMatchObject({
       type: 'point',
@@ -93,12 +106,27 @@ describe('annotationsToChildren 编译 G2 mark spec', () => {
       tooltip: false,
     });
     const data = (mark as Record<string, unknown>).data as Array<Record<string, unknown>>;
-    expect(data).toEqual([{ step: 10, value: 0.5 }]);
+    expect(data).toEqual([{ step: 10, value: 0.5, tagText: '' }]);
+    // 无 label:不渲染 labels
+    expect((mark as Record<string, unknown>).labels).toBeUndefined();
     const encode = (mark as Record<string, unknown>).encode as Record<string, unknown>;
     expect(encode.size).toBeTypeOf('function');
     expect((encode.size as () => number)()).toBe(3);
     const scale = (mark as Record<string, unknown>).scale as Record<string, unknown>;
     expect(scale).toEqual({ size: { type: 'identity' } });
+  });
+
+  it('point 带 label:labels text 从 datum.tagText 取(position top)', () => {
+    const [mark] = annotationsToChildren(
+      [{ id: 'c', kind: 'point', x: 10, y: 0.5, label: ' spike ' }],
+      opts,
+    );
+    const data = (mark as Record<string, unknown>).data as Array<Record<string, unknown>>;
+    expect(data).toEqual([{ step: 10, value: 0.5, tagText: 'spike' }]);
+    const labels = (mark as Record<string, unknown>).labels as Array<Record<string, unknown>>;
+    expect(labels).toHaveLength(1);
+    expect(labels[0].position).toBe('top');
+    expect((labels[0].text as (d: { tagText?: string }) => string)({ tagText: 'spike' })).toBe('spike');
   });
 
   it('xIsTime:lineX 与 point 的 x 转 Date(ms 启发式 ×1000)', () => {
