@@ -510,9 +510,16 @@
         });
       }
       // 用户标注:children 末尾追加(编译层已容错,非法项跳过)。
-      // 标注值吸附数据点/反演自 plot 内点击,均落在当前 scale 域内,不撑大坐标域
+      // 标注值吸附数据点/反演自 plot 内点击,均落在当前 scale 域内,不撑大坐标域。
+      // 带标签的点需要渲染后的 y scale 算引线端点——首渲染拿不到会降级贴点,
+      // 置位 leaderRetryPending,渲染完成后补一次热更新(drawn with leader)
       if (annotations.length > 0) {
-        children.push(...annotationsToChildren(annotations, { xField, yField, xIsTime }));
+        const scales = (chart as any)?.getScale?.();
+        const scaleOk = !!(scales?.y?.map && scales?.y?.invert);
+        children.push(
+          ...annotationsToChildren(annotations, { xField, yField, xIsTime, ...(scaleOk ? { scale: scales } : {}) }),
+        );
+        if (!scaleOk) leaderRetryPending = true;
       }
       options.children = children;
     }
@@ -575,12 +582,23 @@
     }
   }
 
+  /// 标签引线需要渲染后的 y scale:首渲染未就绪时置位,render 完成后补一次热更新
+  let leaderRetryPending = false;
+
   /// render() 是异步的,元素就绪后再挂脉冲;epoch 比对防止过期 promise 给新图挂旧动画
   function renderAndPulse() {
     if (!chart) return;
     const c = chart;
     Promise.resolve(c.render())
-      .then(() => { if (chart === c) startPulse(); })
+      .then(() => {
+        if (chart !== c) return;
+        startPulse();
+        // 首渲染 scale 未就绪(标签降级贴点)→ 这里补一次热更新把引线画上
+        if (leaderRetryPending) {
+          leaderRetryPending = false;
+          hotUpdate();
+        }
+      })
       // 不要静默吞:渲染失败时保留错误现场(后台 tab 的动画冻结不算失败,可见后会恢复)
       .catch((e) => console.error('[trailer] line chart render failed', e));
   }

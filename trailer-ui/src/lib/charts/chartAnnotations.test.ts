@@ -132,6 +132,41 @@ describe('annotationsToChildren 编译 G2 mark spec', () => {
     expect((labels[0].text as (d: { tagText?: string }) => string)({ tagText: 'spike' })).toBe('spike');
   });
 
+  it('point 带标签 + scale:点/引线/远端文字三件套,文字不压线', () => {
+    const scale = { y: { map: (v: number) => v, invert: (v: number) => v } };
+    const marks = annotationsToChildren([{ id: 'c', kind: 'point', x: 10, y: 0.5, label: 'best' }], { ...opts, scale });
+    expect(marks).toHaveLength(3);
+    const [dot, leader, text] = marks as Array<Record<string, any>>;
+    // 点不再带 labels(文字已外置)
+    expect(dot.labels).toBeUndefined();
+    // 引线:同 x 两行,y0=点值,y1=0.43(0.5-0.07 引线长度)
+    expect(leader.type).toBe('line');
+    expect(leader.data).toEqual([
+      { step: 10, value: 0.5 },
+      { step: 10, value: 0.43 },
+    ]);
+    // 远端文字:textBaseline bottom + 白 halo
+    expect(text.type).toBe('text');
+    expect(text.encode).toMatchObject({ text: 'tagText' });
+    expect(text.style.textBaseline).toBe('bottom');
+    expect(text.style.stroke).toBe('#ffffff');
+    expect(text.data).toEqual([{ step: 10, value: 0.43, tagText: 'best' }]);
+  });
+
+  it('point 靠近域顶:引线端点夹在最小 range 之上(不越数据域)', () => {
+    const scale = { y: { map: (v: number) => v, invert: (v: number) => v } };
+    const marks = annotationsToChildren([{ id: 'c', kind: 'point', x: 10, y: 0.05, label: 'top' }], { ...opts, scale });
+    const [, leader] = marks as Array<Record<string, any>>;
+    expect(leader.data[1].value).toBe(0.03);
+  });
+
+  it('point 带标签但 scale 缺 map:降级 labels 贴点(单 mark)', () => {
+    const scale = { y: { invert: (v: number) => v } };
+    const marks = annotationsToChildren([{ id: 'c', kind: 'point', x: 10, y: 0.5, label: 'x' }], { ...opts, scale: scale as any });
+    expect(marks).toHaveLength(1);
+    expect(marks[0].labels).toHaveLength(1);
+  });
+
   it('xIsTime:lineX 与 point 的 x 转 Date(ms 启发式 ×1000)', () => {
     const marks = annotationsToChildren(
       [
