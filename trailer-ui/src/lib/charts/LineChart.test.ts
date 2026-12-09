@@ -502,62 +502,75 @@ describe('LineChart 框选与排除', () => {
   });
 });
 
-// ── 自定义标注(mark):模式按钮 + plot:click 落点 + children 渲染 + 回调入库 ──
-// 坐标换算同点选排除:mock 双 invert 恒等 → plot 内 (20,5) → 最近点 step=20/value≈0.5
+// ── Tag 标注(选点打标签):单按钮模式 + plot:click 吸附选点 + 内联输入框 + children 渲染 ──
+// 坐标换算同点选排除:mock 双 invert 恒等 → plot 内 (20,5) → 最近点 step=20/value=0.5
 
-describe('LineChart 自定义标注', () => {
+async function flushTick() {
+  const { tick } = await import('svelte');
+  await tick();
+}
+
+describe('LineChart Tag 标注(选点打标签)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
   });
 
-  it('未传 onAnnotationsChange 不渲染标注按钮(Boards 外 UI 不变)', async () => {
+  it('未传 onAnnotationsChange 不渲染 Tag 按钮(Boards 外 UI 不变)', async () => {
     const { target, unmount } = await mountLine({ data: chartData });
-    expect(btn(target, '│')).toBeUndefined();
-    expect(btn(target, '─')).toBeUndefined();
-    expect(btn(target, '●')).toBeUndefined();
+    expect(btn(target, '🏷')).toBeUndefined();
     unmount();
   });
 
-  it('传入回调渲染 │ ─ ● 三按钮;点击激活且与 Select/Exclude 互斥', async () => {
+  it('传入回调渲染 Tag 按钮;激活态与 Select 互斥', async () => {
     const { target, unmount } = await mountLine({ data: chartData, onAnnotationsChange: () => {} });
-    expect(btn(target, '│')).toBeTruthy();
-    expect(btn(target, '─')).toBeTruthy();
-    expect(btn(target, '●')).toBeTruthy();
-
-    btn(target, '│')!.click();
-    await flush();
-    expect(btn(target, '│')!.getAttribute('aria-pressed')).toBe('true');
-    // 进标注模式 → Select 被顶掉;反向亦然
+    const tag = btn(target, '🏷');
+    expect(tag).toBeTruthy();
+    tag!.click();
+    await flushTick();
+    expect(tag!.getAttribute('aria-pressed')).toBe('true');
+    // 进 Tag 模式 → Select 被顶掉;反向亦然
     btn(target, 'Select')!.click();
-    await flush();
-    expect(btn(target, '│')!.getAttribute('aria-pressed')).toBe('false');
+    await flushTick();
+    expect(tag!.getAttribute('aria-pressed')).toBe('false');
     expect(btn(target, 'Select')!.getAttribute('aria-pressed')).toBe('true');
-    btn(target, '│')!.click();
-    await flush();
+    tag!.click();
+    await flushTick();
     expect(btn(target, 'Select')!.getAttribute('aria-pressed')).toBe('false');
     unmount();
   });
 
-  it('标注模式 plot:click 延迟 140ms 落竖线:吸附最近 step,回调带 lineX 标注', async () => {
+  it('Tag 模式 plot:click 吸附最近点 → 输入框 → Enter 确认回调带标签', async () => {
     const changes: any[] = [];
     const { target, instance, handler, unmount } = await mountLine({
       data: chartData,
       onAnnotationsChange: (a: any) => changes.push(a),
     });
-    btn(target, '│')!.click();
-    await flush();
+    btn(target, '🏷')!.click();
+    await flushTick();
 
     vi.useFakeTimers();
     try {
-      // offsetX=30,offsetY=25 → data(20,5):吸附最近点 step=20(x),y 不用于 lineX
+      // offsetX=30,offsetY=25 → data(20,5):吸附最近点 step=20/value=0.5,弹输入框
       handler('plot:click')!({ offsetX: 30, offsetY: 25 });
       const before = instance.options.mock.calls.length;
       vi.advanceTimersByTime(200);
+      await flushTick();
+      // 尚未确认:回调未触发、输入框已弹出并聚焦
+      expect(changes).toHaveLength(0);
+      const input = target.querySelector('input[placeholder="label"]') as HTMLInputElement;
+      expect(input).toBeTruthy();
+      // bind:value + Enter 确认
+      input.value = 'spike';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await flushTick(); // bind:value 状态同步后再确认
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await flushTick();
       expect(changes).toHaveLength(1);
-      expect(changes[0]).toEqual([{ id: expect.any(String), kind: 'lineX', x: 20 }]);
-      // 受控流:父组件回传 annotations → chartSync update → 热更新渲染
-      // (直接验证组件把标注编译进 children 由下一用例覆盖)
+      // 回调收到的是整份标注列表
+      expect(changes[0]).toMatchObject([{ id: expect.any(String), kind: 'point', x: 20, y: 0.5, label: 'spike' }]);
+      // 确认后输入框关闭
+      expect(target.querySelector('input[placeholder="label"]')).toBeNull();
       expect(instance.options.mock.calls.length).toBeGreaterThanOrEqual(before);
     } finally {
       vi.useRealTimers();
@@ -565,44 +578,81 @@ describe('LineChart 自定义标注', () => {
     }
   });
 
-  it('双击取消挂起的标注点选(双击序列先发 click,140ms 窗口内取消)', async () => {
+  it('空文字确认 = 取消,不落标注', async () => {
     const changes: any[] = [];
-    const { target, instance, handler, unmount } = await mountLine({
+    const { target, handler, unmount } = await mountLine({
       data: chartData,
       onAnnotationsChange: (a: any) => changes.push(a),
     });
-    btn(target, '│')!.click();
-    await flush();
+    btn(target, '🏷')!.click();
+    await flushTick();
 
     vi.useFakeTimers();
     try {
       handler('plot:click')!({ offsetX: 30, offsetY: 25 });
-      // dblclick → clearXWindow 内 cancelAnnotate(挂起定时器被清)
-      const chartDiv = target.querySelector('.relative > div') as HTMLElement;
-      chartDiv.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
-      vi.advanceTimersByTime(400);
+      vi.advanceTimersByTime(200);
+      await flushTick();
+      const input = target.querySelector('input[placeholder="label"]') as HTMLInputElement;
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await flushTick();
       expect(changes).toHaveLength(0);
-      expect(instance.options.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(target.querySelector('input[placeholder="label"]')).toBeNull();
     } finally {
       vi.useRealTimers();
       unmount();
     }
   });
 
-  it('point 标注点击空白(超 48px 阈值)不落点', async () => {
+  it('双击取消:选点延迟窗内 dblclick 不弹输入框;已弹出时 dblclick 关闭', async () => {
     const changes: any[] = [];
     const { target, handler, unmount } = await mountLine({
       data: chartData,
       onAnnotationsChange: (a: any) => changes.push(a),
     });
-    btn(target, '●')!.click();
-    await flush();
+    btn(target, '🏷')!.click();
+    await flushTick();
+
+    vi.useFakeTimers();
+    try {
+      const chartDiv = target.querySelector('.relative > div') as HTMLElement;
+      // ① 延迟窗内 dblclick:挂起的选点被取消,不弹输入框
+      handler('plot:click')!({ offsetX: 30, offsetY: 25 });
+      chartDiv.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      vi.advanceTimersByTime(400);
+      await flushTick();
+      expect(target.querySelector('input[placeholder="label"]')).toBeNull();
+
+      // ② 已弹出的输入框被 dblclick 关闭
+      handler('plot:click')!({ offsetX: 30, offsetY: 25 });
+      vi.advanceTimersByTime(200);
+      await flushTick();
+      expect(target.querySelector('input[placeholder="label"]')).toBeTruthy();
+      chartDiv.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      await flushTick();
+      expect(target.querySelector('input[placeholder="label"]')).toBeNull();
+      expect(changes).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+      unmount();
+    }
+  });
+
+  it('点击空白(超 48px 阈值)不弹输入框', async () => {
+    const changes: any[] = [];
+    const { target, handler, unmount } = await mountLine({
+      data: chartData,
+      onAnnotationsChange: (a: any) => changes.push(a),
+    });
+    btn(target, '🏷')!.click();
+    await flushTick();
 
     vi.useFakeTimers();
     try {
       // plot (10,120):y=100 远离所有数据点(同点选排除的空白用例)
       handler('plot:click')!({ offsetX: 20, offsetY: 140 });
       vi.advanceTimersByTime(200);
+      await flushTick();
+      expect(target.querySelector('input[placeholder="label"]')).toBeNull();
       expect(changes).toHaveLength(0);
     } finally {
       vi.useRealTimers();
@@ -610,46 +660,71 @@ describe('LineChart 自定义标注', () => {
     }
   });
 
-  it('annotations prop 编译进 children:lineX/lineY/point 形态与 xIsTime Date 转换', async () => {
+  it('annotations prop 编译进 children:point 带 labels,旧 lineX/lineY 仍兼容渲染', async () => {
     const annotations = [
       { id: 'an_1', kind: 'lineX', x: 20 },
       { id: 'an_2', kind: 'lineY', y: 0.5 },
-      { id: 'an_3', kind: 'point', x: 30, y: 0.4 },
+      { id: 'an_3', kind: 'point', x: 30, y: 0.4, label: 'best' },
     ];
     const { instance, unmount } = await mountLine({ data: chartData, annotations });
     const opts = instance.options.mock.calls.at(-1)?.[0];
-    // 有标注 → view + children 形态;主线仍是 children[0]
     expect(opts.type).toBe('view');
     const children = opts.children as any[];
     expect(children.at(-3)).toMatchObject({ type: 'lineX', data: [20] });
     expect(children.at(-2)).toMatchObject({ type: 'lineY', data: [0.5] });
-    expect(children.at(-1).type).toBe('point');
-    expect(children.at(-1).data).toEqual([{ step: 30, value: 0.4 }]);
-    expect(children.at(-1).scale.size).toEqual({ type: 'identity' });
+    const pt = children.at(-1);
+    expect(pt.type).toBe('point');
+    expect(pt.data).toEqual([{ step: 30, value: 0.4, tagText: 'best' }]);
+    expect(pt.scale.size).toEqual({ type: 'identity' });
+    expect(pt.labels).toHaveLength(1);
+    expect(pt.labels[0].position).toBe('top');
     unmount();
   });
 
-  it('chips 清单:标注模式激活时显示,× 删除回调收到过滤后列表', async () => {
+  it('chips 清单(Tag 模式):显示标签文字,点文字进入编辑(预填),× 删除', async () => {
     const changes: any[] = [];
     const annotations = [
-      { id: 'an_1', kind: 'lineX', x: 20 },
-      { id: 'an_2', kind: 'lineY', y: 0.5 },
+      { id: 'an_1', kind: 'point', x: 20, y: 0.5, label: 'foo' },
+      { id: 'an_2', kind: 'point', x: 40, y: 0.3, label: 'bar' },
     ];
     const { target, unmount } = await mountLine({
       data: chartData,
       annotations,
       onAnnotationsChange: (a: any) => changes.push(a),
     });
-    // 非标注模式不显示 chips
-    expect(btn(target, '×')).toBeUndefined();
-    btn(target, '│')!.click();
-    await flush();
-    // 激活后两条 chips 出现(│ 20 / ─ 0.5)
-    const chips = Array.from(target.querySelectorAll('button')).filter((b) => b.title === 'Remove this annotation');
-    expect(chips).toHaveLength(2);
-    chips[1].click();
-    await flush();
-    expect(changes.at(-1)).toEqual([{ id: 'an_1', kind: 'lineX', x: 20 }]);
+    // 非 Tag 模式不显示 chips
+    expect(target.querySelectorAll('button[title="Edit this label"]').length).toBe(0);
+    btn(target, '🏷')!.click();
+    await flushTick();
+    const edits = Array.from(target.querySelectorAll('button[title="Edit this label"]')) as HTMLElement[];
+    expect(edits).toHaveLength(2);
+    expect(target.textContent).toContain('foo (20, 0.5)');
+
+    // 点文字 → 输入框预填现有标签(编辑流)
+    edits[0].click();
+    await flushTick();
+    const input = target.querySelector('input[placeholder="label"]') as HTMLInputElement;
+    expect(input).toBeTruthy();
+    expect(input.value).toBe('foo');
+    // 改文字后 Enter → 回调收到同 id 新 label
+    input.value = 'foo2';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushTick(); // bind:value 状态同步后再确认
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await flushTick();
+    expect(changes.at(-1)).toEqual([
+      { id: 'an_1', kind: 'point', x: 20, y: 0.5, label: 'foo2' },
+      { id: 'an_2', kind: 'point', x: 40, y: 0.3, label: 'bar' },
+    ]);
+
+    // × 删除
+    const dels = Array.from(target.querySelectorAll('button[title="Remove this annotation"]')) as HTMLElement[];
+    dels[1].click();
+    await flushTick();
+    expect(changes.at(-1)).toEqual([
+      // 测试 harness 无父组件回写 prop → 基于挂载时静态 annotations 过滤(label 仍 foo)
+      { id: 'an_1', kind: 'point', x: 20, y: 0.5, label: 'foo' },
+    ]);
     unmount();
   });
 });
