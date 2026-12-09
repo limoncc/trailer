@@ -681,6 +681,26 @@ describe('LineChart Tag 标注(选点打标签)', () => {
     unmount();
   });
 
+  it('标注取所选点所属曲线的系列色(加深)', async () => {
+    const { darkenHex } = await import('./chartAnnotations');
+    const seriesData = [
+      { step: 0, value: 1, series: 'alpha' },
+      { step: 20, value: 0.6, series: 'beta' },
+    ];
+    const annotations = [{ id: 'an_1', kind: 'point', x: 0, y: 1, label: 'a', series: 'alpha' }];
+    const { instance, unmount } = await mountLine({
+      data: seriesData,
+      seriesField: 'series',
+      colors: ['#123456', '#654321'],
+      annotations,
+    });
+    const opts = instance.options.mock.calls.at(-1)?.[0];
+    // children:[主线, ..., 标注三件套降级单点];标注在末尾
+    const dot = (opts.children as any[]).at(-1);
+    expect(dot.style.fill).toBe(darkenHex('#123456'));
+    unmount();
+  });
+
   it('chips 清单(Tag 模式):显示标签文字,点文字进入编辑(预填),× 删除', async () => {
     const changes: any[] = [];
     const annotations = [

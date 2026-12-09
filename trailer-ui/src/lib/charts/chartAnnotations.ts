@@ -25,6 +25,8 @@ export interface ChartAnnotation {
   y?: number;
   /** 点标签文字(point 类型;trim 后非空才保留) */
   label?: string;
+  /** 所选点所属系列(seriesField 值)——标注取该曲线同色(加深);缺省用兜底色 */
+  series?: string;
 }
 
 /// 新标注 id(同 newWidgetId 惯例的独立前缀)
@@ -49,10 +51,11 @@ export function parseAnnotations(raw: unknown): ChartAnnotation[] {
     const x = Number(r.x);
     const y = Number(r.y);
     const label = typeof r.label === 'string' && r.label.trim() ? r.label.trim() : undefined;
-    if (kind === 'lineX' && Number.isFinite(x)) out.push({ id: r.id, kind, x, label });
-    else if (kind === 'lineY' && Number.isFinite(y)) out.push({ id: r.id, kind, y, label });
+    const series = typeof r.series === 'string' && r.series ? r.series : undefined;
+    if (kind === 'lineX' && Number.isFinite(x)) out.push({ id: r.id, kind, x, label, series });
+    else if (kind === 'lineY' && Number.isFinite(y)) out.push({ id: r.id, kind, y, label, series });
     else if (kind === 'point' && Number.isFinite(x) && Number.isFinite(y)) {
-      out.push({ id: r.id, kind, x, y, label });
+      out.push({ id: r.id, kind, x, y, label, series });
     }
   }
   return out;
@@ -76,12 +79,31 @@ export interface AnnotationMarkOptions {
   /** 活跃 y scale(带标签的点:引线端点经 range 空间换算,恒定占绘图区高度);
    *  缺省/不可用 = 降级为 point labels 贴点文字(首渲染 scale 未就绪时) */
   scale?: { y: { map(v: number): number; invert(v: number): number } };
+  /** 标注基础色(一般取所选点所属曲线的系列色);缺省用 ANNOTATION_COLOR。
+   *  渲染时统一 darkenHex 加深,与曲线本体区分 */
+  colorOf?: (a: ChartAnnotation) => string;
 }
 
 /// 引线长度:绘图区(range 空间 0..1)高度的 7%;端点夹在 ≥0.03 内——
 /// 视觉长度恒定且不越出数据域(不撑大 y 坐标域)
 const LEADER_RANGE_DY = 0.07;
 const LEADER_RANGE_MIN = 0.03;
+
+/**
+ * hex 色加深:RGB 各通道 × factor(缺省 0.72,"加深些"但色相可辨)。
+ * 支持 #rgb/#rrggbb;非 hex 原样返回(主题变量等无法算术,交由调用方兜底)。
+ */
+export function darkenHex(hex: string, factor = 0.72): string {
+  const m = /^#([0-9a-f]{6}|[0-9a-f]{3})$/i.exec(hex.trim());
+  if (!m) return hex;
+  const full = m[1].length === 3 ? [...m[1]].map((c) => c + c).join('') : m[1];
+  const n = parseInt(full, 16);
+  const ch = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+  const r = ch(((n >> 16) & 255) * factor);
+  const g = ch(((n >> 8) & 255) * factor);
+  const b = ch((n & 255) * factor);
+  return `#${((r << 16) | (g << 8) | b).toString(16).padStart(6, '0')}`;
+}
 
 /**
  * 单条标注编译为 G2 marks(children 数组元素);非法(缺坐标)返回 []。
@@ -98,6 +120,8 @@ export function annotationToMark(
   opts: AnnotationMarkOptions,
 ): Array<Record<string, unknown>> {
   const { xField, yField, xIsTime, scale } = opts;
+  // 标注色 = 所选点所在曲线的系列色加深(与曲线同色系但更醒目);无 colorOf 兜底紫
+  const color = darkenHex(opts.colorOf ? opts.colorOf(a) : ANNOTATION_COLOR);
   const xv = xIsTime ? new Date(toMs(a.x ?? 0)) : a.x;
   if (a.kind === 'lineX') {
     if (!Number.isFinite(a.x)) return [];
@@ -143,8 +167,8 @@ export function annotationToMark(
     encode: { x: xField, y: yField, size: () => 3 },
     scale: { size: { type: 'identity' } },
     style: {
-      fill: ANNOTATION_COLOR,
-      stroke: ANNOTATION_COLOR,
+      fill: color,
+      stroke: color,
       lineWidth: 1,
       fillOpacity: 0.75,
     },
@@ -158,7 +182,7 @@ export function annotationToMark(
               dy: -10,
               fontSize: 11,
               fontWeight: 600,
-              fill: ANNOTATION_COLOR,
+              fill: color,
               stroke: '#ffffff',
               lineWidth: 3,
               strokeLineJoin: 'round',
@@ -190,7 +214,7 @@ export function annotationToMark(
           { [xField]: xv, [yField]: yLeader },
         ],
         encode: { x: xField, y: yField },
-        style: { stroke: ANNOTATION_COLOR, lineWidth: 1, strokeOpacity: 0.85 },
+        style: { stroke: color, lineWidth: 1, strokeOpacity: 0.85 },
         tooltip: false,
         animate: false,
       },
@@ -205,7 +229,7 @@ export function annotationToMark(
           dy: -6,
           fontSize: 11,
           fontWeight: 600,
-          fill: ANNOTATION_COLOR,
+          fill: color,
           stroke: '#ffffff',
           lineWidth: 3,
           strokeLineJoin: 'round',

@@ -118,8 +118,9 @@
   let tagMode = $state(false);
   /// 标签点选延迟(同点选排除:双击序列先发 click,dblclick 短窗内取消)
   let tagTimer: ReturnType<typeof setTimeout> | null = null;
-  /// 待落标签:吸附到的数据域坐标 + 输入框锚点像素坐标;editId 非空 = 改已有标签
-  let pendingPick = $state<{ ax: number; ay: number; px: number; py: number; editId?: string } | null>(null);
+  /// 待落标签:吸附到的数据域坐标 + 所选点系列(标注取该曲线同色加深) +
+  /// 输入框锚点像素坐标;editId 非空 = 改已有标签
+  let pendingPick = $state<{ ax: number; ay: number; px: number; py: number; series?: string; editId?: string } | null>(null);
   let tagText = $state('');
   let tagInput = $state<HTMLInputElement | null>(null);
 
@@ -516,10 +517,19 @@
       if (annotations.length > 0) {
         const scales = (chart as any)?.getScale?.();
         const scaleOk = !!(scales?.y?.map && scales?.y?.invert);
+        // 标注色 = 所选点所属曲线的系列色(编译层统一 darkenHex 加深);
+        // 单系列与主线 stroke 取色一致
         children.push(
-          ...annotationsToChildren(annotations, { xField, yField, xIsTime, ...(scaleOk ? { scale: scales } : {}) }),
+          ...annotationsToChildren(annotations, {
+            xField, yField, xIsTime,
+            ...(scaleOk ? { scale: scales } : {}),
+            colorOf: (a) =>
+              seriesField
+                ? seriesColor(String(a.series ?? ''))
+                : (color ?? chartPalette()?.[0] ?? '#2563eb'),
+          }),
         );
-        if (!scaleOk) leaderRetryPending = true;
+        if (!scaleOk && leaderRetriedFor !== chart) leaderRetryPending = true;
       }
       options.children = children;
     }
@@ -582,8 +592,10 @@
     }
   }
 
-  /// 标签引线需要渲染后的 y scale:首渲染未就绪时置位,render 完成后补一次热更新
+  /// 标签引线需要渲染后的 y scale:首渲染未就绪时置位,render 完成后补一次热更新。
+  /// 以 chart 实例为幂等键——每个实例最多补一次,否则 scale 永不可用时热更新无限循环
   let leaderRetryPending = false;
+  let leaderRetriedFor: unknown = null;
 
   /// render() 是异步的,元素就绪后再挂脉冲;epoch 比对防止过期 promise 给新图挂旧动画
   function renderAndPulse() {
@@ -596,6 +608,7 @@
         // 首渲染 scale 未就绪(标签降级贴点)→ 这里补一次热更新把引线画上
         if (leaderRetryPending) {
           leaderRetryPending = false;
+          leaderRetriedFor = c;
           hotUpdate();
         }
       })
@@ -759,6 +772,7 @@
         ay: Number(snapped[yField]),
         px: ox,
         py: oy,
+        series: seriesField ? String(snapped[seriesField] ?? '') : undefined,
       };
       tagText = '';
     } catch { /* 坐标换算失败静默,不影响图 */ }
@@ -778,7 +792,7 @@
       if (!label) { cancelTag(); return; }
       onAnnotationsChange([
         ...annotations,
-        { id: newAnnotationId(), kind: 'point', x: pick.ax, y: pick.ay, label },
+        { id: newAnnotationId(), kind: 'point', x: pick.ax, y: pick.ay, label, ...(pick.series !== undefined ? { series: pick.series } : {}) },
       ]);
     }
     cancelTag();
@@ -810,7 +824,7 @@
         py = plotRect.y + my;
       }
     } catch { /* 回退默认锚点 */ }
-    pendingPick = { ax: a.x, ay: a.y, px, py, editId: id };
+    pendingPick = { ax: a.x, ay: a.y, px, py, series: a.series, editId: id };
     tagText = a.label ?? '';
   }
 
