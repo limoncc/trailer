@@ -16,7 +16,7 @@
   import MetricPicker from '$lib/components/MetricPicker.svelte';
   import { Pencil } from 'lucide-svelte';  import BoardsPanel from '$lib/components/boards/BoardsPanel.svelte';
   import TagInput from '$lib/components/TagInput.svelte';
-  import { fetchRunMeta, type GpuInfo } from '$lib/utils/runMeta';
+  import { fetchRunMeta, isActiveRunState, type GpuInfo } from '$lib/utils/runMeta';
   import { tagChipStyle } from '$lib/utils/tagColor';
   import { isShareView } from '$lib/utils/shareView';
   import type { MetricRef } from '$lib/utils/explore';
@@ -465,7 +465,7 @@
     const id = page.params.id;
     if (!id || $refreshInterval <= 0) return;
     const timer = setInterval(() => {
-      if (!id || (runState !== '' && runState !== 'running')) return;
+      if (!id || (runState !== '' && !isActiveRunState(runState))) return;
       if (allMetricsLoaded) {
         loadMetrics(id, { refresh: true });
       } else {
@@ -498,7 +498,7 @@
       </button>
       <button type="button" onclick={createShare} class="px-3 py-1 text-xs border border-border rounded-md hover:bg-accent">Share
       </button>
-      {#if runState && runState !== 'running'}
+      {#if runState && !isActiveRunState(runState)}
         <button
           onclick={handleResume}
           disabled={resuming}
@@ -597,7 +597,7 @@
                 context={m.context}
                 data={m.points}
                 restartSteps={restartSteps}
-                running={runState === 'running'}
+                running={isActiveRunState(runState)}
                 deviceName={gpuNames.get(m.context) ?? ''}
                 onMoveUp={i > 0 ? () => moveMetric(i, -1) : undefined}
                 onMoveDown={i < visibleMetrics.length - 1 ? () => moveMetric(i, 1) : undefined}

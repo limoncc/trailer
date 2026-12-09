@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isActiveRunState } from '$lib/utils/runMeta';
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import ActivityChart from '$lib/charts/ActivityChart.svelte';
@@ -25,7 +26,7 @@
 
   // Top stats
   let projects = $derived([...new Set(runs.map((r: any) => r.project))]);
-  let activeCount = $derived(runs.filter((r: any) => r.state === 'running').length);
+  let activeCount = $derived(runs.filter((r: any) => isActiveRunState(r.state)).length);
   let crashedCount = $derived(runs.filter((r: any) => r.state === 'crashed').length);
   let todayCount = $derived(runs.filter((r: any) => {
     if (!r.created_at) return false;
@@ -52,7 +53,7 @@
       byProject.get(r.project)!.push(r);
     }
     return [...byProject.entries()].map(([project, pruns]) => {
-      const active = pruns.filter((r: any) => r.state === 'running').length;
+      const active = pruns.filter((r: any) => isActiveRunState(r.state)).length;
       let bestKey = '', bestVal: number | null = null;
       for (const r of pruns) {
         for (const [k, v] of Object.entries(r.summary || {})) {

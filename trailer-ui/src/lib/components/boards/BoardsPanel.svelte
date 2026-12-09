@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isActiveRunState } from '$lib/utils/runMeta';
   // ─── Boards tab:run 下多个命名看板(子标签),12 列网格自由布局 ───
   import { onMount } from 'svelte';
   import { Plus, Pencil, Check, LayoutDashboard, Magnet, X, Play, Pause, Square, Radio, Repeat } from 'lucide-svelte';
@@ -219,7 +220,7 @@
 
   // 运行中 run:按全局刷新间隔对当前看板用到的日志类型做增量轮询(line 走 run 页轮询)。
   $effect(() => {
-    if (runState !== 'running' || $refreshInterval <= 0) return;
+    if (!isActiveRunState(runState) || $refreshInterval <= 0) return;
     const timer = setInterval(() => pollLogDataIncremental(), $refreshInterval * 1000);
     return () => clearInterval(timer);
   });
@@ -246,7 +247,7 @@
   // 回放中强制 running=false,抑制 line 最新点脉冲与 info 头部 "in progress"。
   let viewMetrics = $derived(replayActive ? clipMetrics(metrics, replayStep) : metrics);
   let viewBoardsData = $derived(replayActive ? clipBoardsData(boardsData, replayStep) : boardsData);
-  let viewRunning = $derived(replayActive ? false : runState === 'running');
+  let viewRunning = $derived(replayActive ? false : isActiveRunState(runState));
 
   // 回放推进定时器(外部副作用,同上轮询模式)。
   // 墙钟锚定:每 tick 按 Date.now() 换算应处 step——定时器被浏览器限流时

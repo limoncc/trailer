@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isActiveRunState } from '$lib/utils/runMeta';
   import LandscapeCard from './LandscapeCard.svelte';
   import MetricPicker from '$lib/components/MetricPicker.svelte';
   import { refreshInterval } from '$lib/refresh.svelte';
@@ -55,7 +56,7 @@
 
   // 仅运行中 run 实时刷新(终态 run 不再每 5s 空转重拉)
   $effect(() => {
-    if (!runId || $refreshInterval <= 0 || (runState && runState !== 'running')) return;
+    if (!runId || $refreshInterval <= 0 || (runState && !isActiveRunState(runState))) return;
     const timer = setInterval(() => loadLandscapes(true), $refreshInterval * 1000);
     return () => clearInterval(timer);
   });
