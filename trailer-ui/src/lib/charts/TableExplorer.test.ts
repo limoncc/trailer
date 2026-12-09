@@ -8,7 +8,7 @@ vi.mock('@antv/g2', () => {
 
 describe('TableExplorer component', () => {
   it('is exported from charts index', async () => {
-    const charts = await import('./index.ts');
+    const charts = await import('./index');
     expect(charts.TableExplorer).toBeDefined();
   }, 20000);
 

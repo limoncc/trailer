@@ -92,7 +92,7 @@
   }
 </script>
 
-{#snippet paramTreemap(parentTotal)}
+{#snippet paramTreemap(parentTotal: number)}
   <div class="p-4">
     <div class="text-xs font-semibold mb-2 text-foreground/80">Parameters by child</div>
     <div class="relative w-full h-[150px] rounded-md overflow-hidden border border-border/60">

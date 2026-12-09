@@ -259,7 +259,7 @@
     } catch { /* ignore */ }
   }
 
-  function startDrag(e: MouseEvent) {
+  function startDrag(e: PointerEvent) {
     e.preventDefault();
     const startX = e.clientX;
     const startW = sidebarWidth;

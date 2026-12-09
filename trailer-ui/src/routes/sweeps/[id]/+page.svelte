@@ -13,7 +13,7 @@
 
   async function loadRuns() {
     await authReady();
-    sweepId = page.params.id;
+    sweepId = page.params.id ?? '';
     if (!sweepId) { loading = false; return; }
     try {
       const resp = await fetch(`/api/v1/runs?limit=200`);

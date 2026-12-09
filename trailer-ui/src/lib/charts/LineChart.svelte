@@ -316,7 +316,7 @@
         color: seriesField,
       };
       options.type = 'line';
-      options.scale = { ...options.scale, color: { range: palette } };
+      options.scale = { ...((options.scale ?? {}) as Record<string, unknown>), color: { range: palette } };
       // lineWidth is safe to set with seriesField (doesn't override color encoding)
       options.style = { lineWidth, ...(smooth ? { shape: 'smooth' } : {}) };
     } else {
@@ -861,8 +861,9 @@
       container,
       autoFit: true,
       height,
-      animate: true,
-      ...(theme ? { theme } : {}),
+      // G2 v5 运行时接受主题对象(chartTheme 注入链依赖),但 5.2 的 RuntimeOptions
+      // 类型只标 theme?: string——类型滞后,按实际运行时行为断言
+      ...(theme ? { theme: theme as unknown as string } : {}),
     });
     chart.options(buildOptions());
     bindChartEvents(chart);

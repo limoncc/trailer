@@ -8,7 +8,7 @@ vi.mock('@antv/g2', () => {
 
 describe('TextExplorer component', () => {
   it('is exported from charts index', async () => {
-    const charts = await import('./index.ts');
+    const charts = await import('./index');
     expect(charts.TextExplorer).toBeDefined();
   }, 20000);
 

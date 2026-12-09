@@ -172,7 +172,8 @@ export class PCA3DViewer {
       this._dragButton = e.button;
       el.style.cursor = e.button === 2 ? 'move' : 'grabbing';
       this._clearHover();
-      if (el.setPointerCapture) { try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ } }
+      // mousedown 是 MouseEvent:运行时无 pointerId,同 landscape-viewer 的现状 no-op
+      if (el.setPointerCapture) { try { el.setPointerCapture((e as PointerEvent).pointerId); } catch { /* ignore */ } }
     });
     el.addEventListener('contextmenu', (e) => e.preventDefault());
     const endDrag = () => {

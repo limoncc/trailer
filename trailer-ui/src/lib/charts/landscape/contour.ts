@@ -27,7 +27,8 @@ export function buildContourRings(
 
   const values = Float64Array.from(z);
   const generator = contours().size([nCols, nRows]).thresholds(levels);
-  const multipolygons = generator(values);
+  // d3-contour 类型只认 number[],运行时按 ArrayLike 索引访问——Float64Array 直接可用
+  const multipolygons = generator(values as unknown as number[]);
 
   const x0 = Number(xs[0]);
   const y0 = Number(ys[0]);

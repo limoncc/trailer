@@ -159,7 +159,7 @@ export interface MediaWidget extends WidgetBase {
 /** 信息卡主体瓦片来源:status=头部条(模型名+状态+step+时长,一张卡勾一次) /
  *  config 超参 / 当前步数下的指标值(带 Δ) / 训练成本(可自定义 label)。 */
 export type InfoItem =
-  | { src: 'status' }
+  | { src: 'status'; label?: string }
   | { src: 'config'; path: string; label?: string }
   | { src: 'metric'; key: string; context: string; label?: string }
   | { src: 'cost'; label?: string };

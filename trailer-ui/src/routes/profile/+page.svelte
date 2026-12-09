@@ -377,7 +377,7 @@
           <div class="flex items-center gap-2 mt-3 p-3 bg-muted/30 rounded-md">
             <span class="text-xs text-muted-foreground">New password for user #{resetTarget}:</span>
             <input bind:value={resetPw} type="password" placeholder="new password" class="flex-1 px-2 py-1 text-xs border border-border rounded-md bg-background" />
-            <button onclick={() => resetUserPassword(resetTarget)} disabled={!resetPw} class="px-2 py-1 text-xs bg-primary text-primary-foreground rounded-md disabled:opacity-30">Reset</button>
+            <button onclick={() => { if (resetTarget !== null) resetUserPassword(resetTarget); }} disabled={!resetPw} class="px-2 py-1 text-xs bg-primary text-primary-foreground rounded-md disabled:opacity-30">Reset</button>
             <button onclick={() => { resetTarget = null; resetPw = ''; }} class="px-2 py-1 text-xs border border-border rounded-md">Cancel</button>
           </div>
         {/if}
