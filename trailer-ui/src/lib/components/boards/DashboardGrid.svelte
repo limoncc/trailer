@@ -13,6 +13,7 @@
   import type { BoardsData, MetricSeries } from './boardsData';
   import type { ExploreCtx } from '$lib/utils/exploreWidgets';
   import type { FilterPersistState } from '$lib/charts/lineFilter';
+  import type { ChartAnnotation } from '$lib/charts/chartAnnotations';
   import WidgetContent from './WidgetContent.svelte';
 import { onMount } from 'svelte';
 
@@ -320,6 +321,11 @@ import { onMount } from 'svelte';
     onChange(widgets.map((w) => (w.id === widget.id && w.type === 'line' ? { ...w, filter } : w)));
   }
 
+  /** line 卡自定义标注变更 → 更新该卡 annotations 字段 → onChange 入库 */
+  function handleLineAnnotationsChange(widget: DashWidget, annotations: ChartAnnotation[]) {
+    onChange(widgets.map((w) => (w.id === widget.id && w.type === 'line' ? { ...w, annotations } : w)));
+  }
+
   function focusOnMount(node: HTMLInputElement) {
     node.focus();
     node.select();
@@ -450,7 +456,7 @@ import { onMount } from 'svelte';
           <!-- 单卡渲染失败只在卡内显示错误,不让异常冒泡拖垮整个看板 -->
           <svelte:boundary onerror={() => {}}>
             <WidgetContent {widget} {runId} {metrics} data={boardsData} heightPx={contentHeight(effectiveH(widget))} {running} {runState} {runInfo} {replayStep} {explore} editing={editing && (widget.type === 'info' || widget.type === 'summary')} onLabelEdit={(itemIdx, label) => handleInfoLabelEdit(widget, itemIdx, label)}
-            onTitleChange={(t) => onChange(widgets.map((w) => (w.id === widget.id ? { ...w, title: t || undefined } : w)))} onModelLabelEdit={(label) => handleInfoModelLabelEdit(widget, label)} onFilterChange={(filter) => handleLineFilterChange(widget, filter)} onSmoothChange={explore && widget.type === 'line' ? (v) => handleLineSmoothChange(widget, v) : undefined} />
+            onTitleChange={(t) => onChange(widgets.map((w) => (w.id === widget.id ? { ...w, title: t || undefined } : w)))} onModelLabelEdit={(label) => handleInfoModelLabelEdit(widget, label)} onFilterChange={(filter) => handleLineFilterChange(widget, filter)} onAnnotationsChange={(annotations) => handleLineAnnotationsChange(widget, annotations)} onSmoothChange={explore && widget.type === 'line' ? (v) => handleLineSmoothChange(widget, v) : undefined} />
             {#snippet failed(error: unknown)}
               <div class="h-full flex items-center justify-center text-xs text-destructive text-center px-2">
                 Widget failed to render: {(error as Error)?.message ?? String(error)}

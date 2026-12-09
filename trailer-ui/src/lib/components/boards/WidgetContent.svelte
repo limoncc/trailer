@@ -21,6 +21,7 @@
   import type { MetricRef } from '$lib/utils/explore';
   import type { BoardsData, MediaRow, MetricSeries } from './boardsData';
   import type { FilterPersistState } from '$lib/charts/lineFilter';
+  import type { ChartAnnotation } from '$lib/charts/chartAnnotations';
   import InfoCard from './InfoCard.svelte';
   // ─── Explore 对比看板分支(scatter/pair/parallel/diff/summary)与多 run line ───
   import ScatterChart from '$lib/charts/ScatterChart.svelte';
@@ -77,6 +78,8 @@
     onModelLabelEdit?: (label: string) => void;
     /** line 卡 Select/Exclude 过滤状态变更 → 上抛写回 widget.filter 并入库 */
     onFilterChange?: (filter: FilterPersistState) => void;
+    /** line 卡自定义标注变更 → 上抛写回 widget.annotations 并入库 */
+    onAnnotationsChange?: (annotations: ChartAnnotation[]) => void;
     /** 全局回放步(Boards 回放);null = 非回放态 */
     replayStep?: number | null;
     /** 图上 Smooth 快捷按钮 → 写回 widget.smooth(0=关,>0=窗口) */
@@ -85,7 +88,7 @@
     explore?: ExploreCtx;
   }
 
-  let { widget, runId, metrics, data, heightPx, running = false, runState = '', runInfo, editing = false, onLabelEdit, onModelLabelEdit, onFilterChange, replayStep = null, onSmoothChange, onTitleChange, explore }: Props = $props();
+  let { widget, runId, metrics, data, heightPx, running = false, runState = '', runInfo, editing = false, onLabelEdit, onModelLabelEdit, onFilterChange, onAnnotationsChange, replayStep = null, onSmoothChange, onTitleChange, explore }: Props = $props();
 
   // ─── 视口内懒挂载:G2/Three 实例创建贵(单卡 100ms+),新增卡/整板加载时
   // 只渲染视口附近的卡,滚到附近(300px 预载)才挂载真实内容;一次性闩,之后保持
@@ -739,6 +742,8 @@
       markers={lineMarkers}
       initialFilter={widget.filter}
       {onFilterChange}
+      annotations={widget.annotations ?? []}
+      {onAnnotationsChange}
     />
     {#if lineData.length === 0}
       <div

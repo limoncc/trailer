@@ -4,6 +4,7 @@
   import { g2Theme, onChartThemeChange, adaptiveTicks, chartPalette } from './chartTheme.svelte';
   import { filterLineData, findNearestDatum, pointKey, toNum, loadFilterState, saveFilterState } from './lineFilter';
   import type { ExcludeRange, XWindow, FilterPersistState } from './lineFilter';
+  import { annotationsToChildren, newAnnotationId, type AnnotationKind, type ChartAnnotation } from './chartAnnotations';
   import { splitByRestarts, unionRestartRows } from './restarts';
 
   interface DataPoint {
@@ -51,6 +52,11 @@
     initialFilter?: FilterPersistState | null;
     /// 过滤状态变更回调（看板卡写回 widget.filter → 入库）；存在时回调优先、不再写 localStorage
     onFilterChange?: (filter: FilterPersistState) => void;
+    /// 用户自定义标注（数据域坐标）。传入 onAnnotationsChange 才渲染标注按钮
+    /// （同 onSmoothToggle 先例：无持久化通道的场景 UI 不暴露）
+    annotations?: ChartAnnotation[];
+    /// 标注变更回调（看板卡写回 widget.annotations → 入库）
+    onAnnotationsChange?: (annotations: ChartAnnotation[]) => void;
   }
 
   let {
@@ -79,6 +85,8 @@
     storageKey,
     initialFilter = null,
     onFilterChange,
+    annotations = [],
+    onAnnotationsChange,
   }: Props = $props();
 
   let container: HTMLDivElement;
@@ -104,6 +112,12 @@
   /// brush 结束时间戳:其后短窗内的 click 视为拖拽副产物,防止误触发点选排除
   let lastBrushAt = 0;
   let clickExcludeTimer: ReturnType<typeof setTimeout> | null = null;
+  /// 标注模式:与 Select/Exclude 互斥(进入任一方时清另一方)。激活时点击图内
+  /// 按所选类型落一条标注;标注数据经 onAnnotationsChange 入库(widget.annotations),
+  /// 模式本身是瞬态不持久化(持久化的是标注,不是手势)
+  let annotateKind = $state<AnnotationKind | null>(null);
+  /// 标注点选延迟(同点选排除:双击序列先发 click,dblclick 短窗内取消)
+  let annotateTimer: ReturnType<typeof setTimeout> | null = null;
 
   /// 结构性选项(log 轴/平滑等)变化需销毁重建,确保 G2 scale 干净切换;纯数据变化走热更新
   function structKey(): string {
@@ -396,7 +410,7 @@
       const ms = !isNaN(raw) && raw > 0 && raw < 1e11 ? raw * 1000 : raw;
       return new Date(ms);
     });
-    if (staleSegments.length > 0 || resumePointRows.length > 0 || markers.length > 0) {
+    if (staleSegments.length > 0 || resumePointRows.length > 0 || markers.length > 0 || annotations.length > 0) {
       const lineSpec: Record<string, unknown> = { ...options, data: mainData };
       delete lineSpec.animate;
       options.type = 'view';
@@ -490,6 +504,11 @@
           },
           animate: false,
         });
+      }
+      // 用户标注:children 末尾追加(编译层已容错,非法项跳过)。
+      // 标注值吸附数据点/反演自 plot 内点击,均落在当前 scale 域内,不撑大坐标域
+      if (annotations.length > 0) {
+        children.push(...annotationsToChildren(annotations, { xField, yField, xIsTime }));
       }
       options.children = children;
     }
@@ -610,21 +629,32 @@
     requestUpdate();
   }
 
-  // ─── 点选排除:用 plot:click(图内任意单击都触发,不必命中 1.5px 的线——
+  // ─── 点选:Exclude 模式排除最近点;标注模式按所选类型落标注。
+  ///     用 plot:click(图内任意单击都触发,不必命中 1.5px 的线——
   ///     element:click 命中率过低是"点选不灵敏"的根因之一),按坐标找最近点。
   ///     延迟执行:双击序列会先发 detail=1 的 click,由 dblclick 在窗口内取消 ───
   function onPlotClick(e: any) {
-    if (brushMode !== 'exclude') return;
-    // 框选拖完浏览器仍会补发 click——短窗内忽略,防框选后误排除最近点
+    const annotate = annotateKind;
+    const excluding = brushMode === 'exclude';
+    if (!annotate && !excluding) return;
+    // 框选拖完浏览器仍会补发 click——短窗内忽略,防框选后误排除/误标注
     if (Date.now() - lastBrushAt < 350) return;
     if (clickExcludeTimer) clearTimeout(clickExcludeTimer);
+    if (annotateTimer) clearTimeout(annotateTimer);
     const ox = e?.offsetX;
     const oy = e?.offsetY;
     if (!Number.isFinite(ox) || !Number.isFinite(oy)) return;
-    clickExcludeTimer = setTimeout(() => {
-      clickExcludeTimer = null;
-      applyPointExclude(ox, oy);
-    }, 140);
+    if (excluding) {
+      clickExcludeTimer = setTimeout(() => {
+        clickExcludeTimer = null;
+        applyPointExclude(ox, oy);
+      }, 140);
+    } else {
+      annotateTimer = setTimeout(() => {
+        annotateTimer = null;
+        addAnnotationAt(annotate!, ox, oy);
+      }, 140);
+    }
   }
 
   function applyPointExclude(ox: number, oy: number) {
@@ -669,6 +699,78 @@
     } catch { /* 坐标换算失败静默,不影响图 */ }
   }
 
+  /// 标注落点:plot:click 延迟后调用。两步反演同 applyPointExclude
+  /// (coordinate.invert → scale.invert,time/log 均正确)。
+  /// 三种类型都优先吸附最近数据点(48px 阈值)——值落在 scale 域内,不撑大坐标域;
+  /// lineX/lineY 未命中(点击空白)退用原始反演值(参考线落空白处语义成立);
+  /// point 未命中不加(点标注必须落在数据上)。
+  function addAnnotationAt(kind: AnnotationKind, ox: number, oy: number) {
+    if (!chart || annotateKind !== kind || !onAnnotationsChange) return;
+    try {
+      const coordinate = (chart as any).getCoordinate?.();
+      const scales = (chart as any).getScale?.();
+      if (!coordinate?.invert || !scales?.x?.invert || !scales?.y?.invert) return;
+      const plotRect = getPlotRect();
+      if (!plotRect) return;
+      const px = ox - plotRect.x;
+      const py = oy - plotRect.y;
+      const [rangeX, rangeY] = coordinate.invert([px, py]);
+      const dataX = toNum(scales.x.invert(rangeX));
+      const dataY = toNum(scales.y.invert(rangeY));
+      if (!Number.isFinite(dataX) || !Number.isFinite(dataY)) return;
+      let ax = dataX;
+      let ay = dataY;
+      let snapped: Record<string, unknown> | null = null;
+      if (lastPlotData.length > 0) {
+        let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+        for (const r of lastPlotData) {
+          const rx = toNum(r[xField]);
+          const ry = Number(r[yField]);
+          if (Number.isFinite(rx)) { if (rx < xMin) xMin = rx; if (rx > xMax) xMax = rx; }
+          if (Number.isFinite(ry)) { if (ry < yMin) yMin = ry; if (ry > yMax) yMax = ry; }
+        }
+        snapped = findNearestDatum(lastPlotData, {
+          xField, yField,
+          clickX: dataX, clickY: dataY,
+          xMin, xMax, yMin, yMax,
+          plotW: plotRect.w, plotH: plotRect.h, maxPixelDist: 48,
+        });
+      }
+      if (snapped) {
+        ax = toNum(snapped[xField]);
+        ay = Number(snapped[yField]);
+      } else if (kind === 'point') {
+        return; // 点击空白不落点标注
+      }
+      const item: ChartAnnotation =
+        kind === 'lineX' ? { id: newAnnotationId(), kind, x: ax }
+        : kind === 'lineY' ? { id: newAnnotationId(), kind, y: ay }
+        : { id: newAnnotationId(), kind, x: ax, y: ay };
+      onAnnotationsChange([...annotations, item]);
+    } catch { /* 坐标换算失败静默,不影响图 */ }
+  }
+
+  /// 删除单条标注(chips × 按钮);空列表原样回调不发出
+  function removeAnnotation(id: string) {
+    if (!onAnnotationsChange) return;
+    onAnnotationsChange(annotations.filter((a) => a.id !== id));
+  }
+
+  function cancelAnnotate() {
+    if (annotateTimer) {
+      clearTimeout(annotateTimer);
+      annotateTimer = null;
+    }
+  }
+
+  /// 标注模式切换(与 Select/Exclude 互斥);模式瞬态不入库
+  function toggleAnnotate(kind: AnnotationKind) {
+    cancelAnnotate();
+    annotateKind = annotateKind === kind ? null : kind;
+    if (annotateKind) brushMode = 'none';
+    requestUpdate();
+  }
+
   /// plot 区域(canvas 内)原点与尺寸:遍历 G 场景找 className='plot' 的 rect。
   /// G 的 getBoundingClientRect 返回 viewport 相对,须再减 canvas 的 viewport 偏移。
   function getPlotRect(): { x: number; y: number; w: number; h: number } | null {
@@ -699,6 +801,7 @@
 
   function clearXWindow() {
     cancelPointExclude();
+    cancelAnnotate();
     if (xWindow === null) return;
     xWindow = null;
     persistFilter();
@@ -715,6 +818,7 @@
 
   function toggleSelectMode() {
     cancelPointExclude();
+    annotateKind = null;
     brushMode = brushMode === 'select' ? 'none' : 'select';
     persistFilter();
     requestUpdate(); // interaction 开关随 options 重建(G2 update 会销毁/注入 brush 手势)
@@ -722,6 +826,7 @@
 
   function toggleExcludeMode() {
     cancelPointExclude();
+    annotateKind = null;
     brushMode = brushMode === 'exclude' ? 'none' : 'exclude';
     persistFilter();
     requestUpdate();
@@ -732,6 +837,13 @@
       return new Date(v).toLocaleString('en-US', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
     }
     return String(Math.round(v * 1000) / 1000);
+  }
+
+  /// 标注 chips 文案(标注模式激活时的可删除清单)
+  function annChipLabel(a: ChartAnnotation): string {
+    if (a.kind === 'lineX') return `│ ${fmtBound(a.x!)}`;
+    if (a.kind === 'lineY') return `─ ${fmtBound(a.y!)}`;
+    return `● (${fmtBound(a.x!)}, ${fmtBound(a.y!)})`;
   }
 
   /// G2 emitter 事件统一挂载/卸载(createChart 重建时旧实例已 destroy,只需新挂)。
@@ -780,7 +892,7 @@
 
   /// props 变化 → 图表更新的命令式通道:use: action 的 update 在参数表达式
   /// 变化时被模板调用,不经过 $effect。悬停监听也挂在这里(action 挂载即注册)。
-  function chartSync(node: HTMLDivElement, _params: { data: DataPoint[]; markers: Props['markers'] }) {
+  function chartSync(node: HTMLDivElement, _params: { data: DataPoint[]; markers: Props['markers']; annotations: Props['annotations'] }) {
     const onEnter = () => { hoverPause = true; };
     node.addEventListener('pointerenter', onEnter);
     node.addEventListener('pointerleave', flushPendingHotUpdate);
@@ -842,9 +954,9 @@
   <div class="relative w-full">
     <div
       bind:this={container}
-      class="w-full {brushMode !== 'none' ? 'cursor-crosshair' : ''}"
+      class="w-full {brushMode !== 'none' || annotateKind ? 'cursor-crosshair' : ''}"
       style="height: {height}px;"
-      use:chartSync={{ data, markers }}
+      use:chartSync={{ data, markers, annotations }}
     ></div>
     <!-- 图内工具条(卡片右上):Select/Exclude 模式按钮(互斥,需先点按钮再操作)、
          恢复排除、显示窗口提示。仅图会话状态,文案英文。 -->
@@ -911,6 +1023,63 @@
       >
         Exclude
       </button>
+      {#if onAnnotationsChange}
+        <button
+          type="button"
+          class="flex items-center px-1.5 py-0.5 text-[10px] leading-none border rounded transition-colors {annotateKind === 'lineX'
+            ? 'border-violet-500 bg-violet-500/15 text-violet-600 dark:text-violet-400'
+            : 'border-border bg-background/90 text-muted-foreground hover:text-foreground'}"
+          title={annotateKind === 'lineX'
+            ? 'Marking vertical line: click the chart (snaps to nearest step)'
+            : 'Mark vertical reference line: click the chart'}
+          aria-pressed={annotateKind === 'lineX'}
+          onclick={() => toggleAnnotate('lineX')}
+        >
+          │
+        </button>
+        <button
+          type="button"
+          class="flex items-center px-1.5 py-0.5 text-[10px] leading-none border rounded transition-colors {annotateKind === 'lineY'
+            ? 'border-violet-500 bg-violet-500/15 text-violet-600 dark:text-violet-400'
+            : 'border-border bg-background/90 text-muted-foreground hover:text-foreground'}"
+          title={annotateKind === 'lineY'
+            ? 'Marking horizontal line: click the chart'
+            : 'Mark horizontal reference line: click the chart'}
+          aria-pressed={annotateKind === 'lineY'}
+          onclick={() => toggleAnnotate('lineY')}
+        >
+          ─
+        </button>
+        <button
+          type="button"
+          class="flex items-center px-1.5 py-0.5 text-[10px] leading-none border rounded transition-colors {annotateKind === 'point'
+            ? 'border-violet-500 bg-violet-500/15 text-violet-600 dark:text-violet-400'
+            : 'border-border bg-background/90 text-muted-foreground hover:text-foreground'}"
+          title={annotateKind === 'point'
+            ? 'Marking point: click near a data point'
+            : 'Mark point: click near a data point'}
+          aria-pressed={annotateKind === 'point'}
+          onclick={() => toggleAnnotate('point')}
+        >
+          ●
+        </button>
+      {/if}
     </div>
+    <!-- 标注清单(仅标注模式激活时):点击 × 删除;紫色系与按钮一致 -->
+    {#if annotateKind && annotations.length > 0 && onAnnotationsChange}
+      <div class="absolute top-8 right-1 z-10 flex flex-col items-end gap-1">
+        {#each annotations as a (a.id)}
+          <button
+            type="button"
+            class="flex items-center gap-1 px-1.5 py-0.5 text-[10px] leading-none border border-violet-500/50 rounded bg-background/90 text-violet-600 dark:text-violet-400 hover:text-foreground transition-colors"
+            title="Remove this annotation"
+            onclick={() => removeAnnotation(a.id)}
+          >
+            {annChipLabel(a)}
+            <span aria-hidden="true">×</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
   </div>
 </div>
