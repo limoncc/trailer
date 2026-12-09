@@ -126,6 +126,9 @@ describe('annotationsToChildren 编译 G2 mark spec', () => {
     const labels = (mark as Record<string, unknown>).labels as Array<Record<string, unknown>>;
     expect(labels).toHaveLength(1);
     expect(labels[0].position).toBe('top');
+    // 居中于点 + 白色 halo(压线可读)
+    expect(labels[0].textAlign).toBe('center');
+    expect(labels[0].stroke).toBe('#ffffff');
     expect((labels[0].text as (d: { tagText?: string }) => string)({ tagText: 'spike' })).toBe('spike');
   });
 

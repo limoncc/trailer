@@ -138,10 +138,15 @@ export function annotationToMark(
             {
               text: (d: { tagText?: string }) => d.tagText ?? '',
               position: 'top',
-              dy: -6,
+              // 居中于点正上方并上移,避开曲线;白色描边 halo 保证压线时可读
+              textAlign: 'center',
+              dy: -10,
               fontSize: 11,
-              fill: ANNOTATION_COLOR,
               fontWeight: 600,
+              fill: ANNOTATION_COLOR,
+              stroke: '#ffffff',
+              lineWidth: 3,
+              strokeLineJoin: 'round',
             },
           ],
         }
