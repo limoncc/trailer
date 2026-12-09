@@ -470,13 +470,15 @@ describe('WidgetContent line — explore (multi run)', () => {
     target.remove();
   });
 
-  it('draws explore lines thicker (2px) for overlap readability', async () => {
+  // 5f97559 有意移除 explore 2px 覆盖(与 Boards 统一默认 1.5px),本用例是回归守卫:
+  // 防止 explore 线宽再次与 Boards 分叉(旧断言 toBe(2) 与该对齐提交冲突,长期挂红)
+  it('keeps the default 1.5px lineWidth for explore callers (aligned with Boards — 5f97559)', async () => {
     const { target, component } = await mountContent(lineWidget(), {
       metrics: [...metricSeries('r1'), ...metricSeries('r2')],
       explore: makeCtx(),
     });
     const spec = await lastSpec();
-    expect((spec!.style as { lineWidth?: number }).lineWidth).toBe(2);
+    expect((spec!.style as { lineWidth?: number }).lineWidth).toBe(1.5);
     unmount(component);
     target.remove();
   });
