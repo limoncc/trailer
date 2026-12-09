@@ -7,6 +7,7 @@ import {
   type ColorSpec,
 } from './explore';
 import { parseFilterState, type FilterPersistState } from '../charts/lineFilter';
+import { parseAnnotations, type ChartAnnotation } from '../charts/chartAnnotations';
 
 // ─── 看板布局模型(Boards 单 run 看板 + Explore 多 run 对比看板共用) ───
 // 持久化为 run_dashboards.layout(Boards)/ explores.config.layout(Explore) 的 JSON 串;
@@ -62,6 +63,8 @@ export interface LineWidget extends WidgetBase {
   colorBy?: ColorSpec;
   /** Select/Exclude 过滤状态(brushMode/xWindow/excludes,随 layout 入库跨设备共享) */
   filter?: FilterPersistState;
+  /** 用户自定义标注(竖线/横线/点,数据域坐标,随 layout 入库) */
+  annotations?: ChartAnnotation[];
 }
 
 // ─── Explore 对比看板专用卡(单 run 语义的 hist/figure/text/… 不进 Explore) ───
@@ -344,9 +347,13 @@ function parseWidget(raw: unknown): DashWidget | null {
         xLog: r.xLog === true ? true : undefined,
         yLog: r.yLog === true,
         colorBy: parseColorSpec(r.colorBy),
-        // 该分支显式构造,未知字段必丢——filter 必须显式解析(非法/缺失 → undefined)
-        filter: parseFilterState(r.filter) ?? undefined,
-      };
+      // 该分支显式构造,未知字段必丢——filter/annotations 必须显式解析(非法/缺失 → undefined)
+      filter: parseFilterState(r.filter) ?? undefined,
+      annotations: (() => {
+        const list = parseAnnotations(r.annotations);
+        return list.length > 0 ? list : undefined;
+      })(),
+    };
     }
     case 'hist': {
       if (typeof r.key !== 'string' || !r.key) return null;

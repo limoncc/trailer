@@ -611,6 +611,49 @@ describe('info widgets', () => {
     expect((parsed.widgets[1] as any).filter).toBeUndefined();
   });
 
+  it('parses line card annotations with roundtrip; empty/missing → undefined', () => {
+    const annotations = [
+      { id: 'an_a', kind: 'lineX', x: 42 },
+      { id: 'an_b', kind: 'point', x: 10, y: 0.5 },
+    ];
+    const parsed = parseLayout(JSON.stringify({
+      version: 3,
+      widgets: [
+        { id: 'l1', type: 'line', w: 9, h: 6, metrics: [{ key: 'loss', context: '' }], annotations },
+        { id: 'l2', type: 'line', w: 9, h: 6, metrics: [{ key: 'loss', context: '' }], annotations: [] },
+        { id: 'l3', type: 'line', w: 9, h: 6, metrics: [{ key: 'loss', context: '' }] },
+      ],
+    }));
+    expect((parsed.widgets[0] as any).annotations).toEqual(annotations);
+    expect((parsed.widgets[1] as any).annotations).toBeUndefined();
+    expect((parsed.widgets[2] as any).annotations).toBeUndefined();
+    const again = parseLayout(serializeLayout(parsed));
+    expect((again.widgets[0] as any).annotations).toEqual(annotations);
+  });
+
+  it('line card annotations: 非法项逐条丢弃(整体空 → undefined)', () => {
+    const parsed = parseLayout(JSON.stringify({
+      version: 3,
+      widgets: [
+        {
+          id: 'l1', type: 'line', w: 9, h: 6, metrics: [{ key: 'loss', context: '' }],
+          annotations: [
+            { id: 'ok', kind: 'lineY', y: 1 },
+            'junk',
+            { id: 'bad', kind: 'rangeX', x: 1, x1: 2 },
+            { id: 'bad2', kind: 'point', x: 1 },
+          ],
+        },
+        {
+          id: 'l2', type: 'line', w: 9, h: 6, metrics: [{ key: 'loss', context: '' }],
+          annotations: 'not-array',
+        },
+      ],
+    }));
+    expect((parsed.widgets[0] as any).annotations).toEqual([{ id: 'ok', kind: 'lineY', y: 1 }]);
+    expect((parsed.widgets[1] as any).annotations).toBeUndefined();
+  });
+
   it('defaultSize and defaultWidgetTitle', () => {
     expect(defaultSize('info')).toEqual({ w: 9, h: 6 });
     expect(defaultWidgetTitle({ id: 'i', type: 'info', items: [], w: 9, h: 6 })).toBe('Training Info');
