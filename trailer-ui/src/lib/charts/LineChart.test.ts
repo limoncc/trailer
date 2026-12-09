@@ -179,16 +179,17 @@ async function flush(ms = 30) {
   await new Promise((r) => setTimeout(r, ms));
 }
 
+/// 按文案找工具条按钮(英文:Select / Exclude / Restore / 标注 │ ─ ●);
+/// 模块层共享(框选与标注两组用例同用),函数声明提升
+function btn(target: HTMLElement, label: string) {
+  return Array.from(target.querySelectorAll('button')).find((b) => b.textContent?.trim().startsWith(label));
+}
+
 describe('LineChart 框选与排除', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
   });
-
-  /// 按文案找工具条按钮(英文:Select / Exclude / Restore)
-  function btn(target: HTMLElement, label: string) {
-    return Array.from(target.querySelectorAll('button')).find((b) => b.textContent?.trim().startsWith(label));
-  }
 
   it('不再注入 slider;默认无框选手势,Select 模式激活后注入 brushXHighlight', async () => {
     const { target, opts, instance, unmount } = await mountLine({ data: chartData });
@@ -497,6 +498,158 @@ describe('LineChart 框选与排除', () => {
     expect(changes[0]).toMatchObject({ brushMode: 'select' });
     expect(changes[1]).toMatchObject({ xWindow: [15, 35] });
     expect(localStorage.getItem('trailer-line-filter-unit-cb')).toBeNull();
+    unmount();
+  });
+});
+
+// ── 自定义标注(mark):模式按钮 + plot:click 落点 + children 渲染 + 回调入库 ──
+// 坐标换算同点选排除:mock 双 invert 恒等 → plot 内 (20,5) → 最近点 step=20/value≈0.5
+
+describe('LineChart 自定义标注', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+  });
+
+  it('未传 onAnnotationsChange 不渲染标注按钮(Boards 外 UI 不变)', async () => {
+    const { target, unmount } = await mountLine({ data: chartData });
+    expect(btn(target, '│')).toBeUndefined();
+    expect(btn(target, '─')).toBeUndefined();
+    expect(btn(target, '●')).toBeUndefined();
+    unmount();
+  });
+
+  it('传入回调渲染 │ ─ ● 三按钮;点击激活且与 Select/Exclude 互斥', async () => {
+    const { target, unmount } = await mountLine({ data: chartData, onAnnotationsChange: () => {} });
+    expect(btn(target, '│')).toBeTruthy();
+    expect(btn(target, '─')).toBeTruthy();
+    expect(btn(target, '●')).toBeTruthy();
+
+    btn(target, '│')!.click();
+    await flush();
+    expect(btn(target, '│')!.getAttribute('aria-pressed')).toBe('true');
+    // 进标注模式 → Select 被顶掉;反向亦然
+    btn(target, 'Select')!.click();
+    await flush();
+    expect(btn(target, '│')!.getAttribute('aria-pressed')).toBe('false');
+    expect(btn(target, 'Select')!.getAttribute('aria-pressed')).toBe('true');
+    btn(target, '│')!.click();
+    await flush();
+    expect(btn(target, 'Select')!.getAttribute('aria-pressed')).toBe('false');
+    unmount();
+  });
+
+  it('标注模式 plot:click 延迟 140ms 落竖线:吸附最近 step,回调带 lineX 标注', async () => {
+    const changes: any[] = [];
+    const { target, instance, handler, unmount } = await mountLine({
+      data: chartData,
+      onAnnotationsChange: (a: any) => changes.push(a),
+    });
+    btn(target, '│')!.click();
+    await flush();
+
+    vi.useFakeTimers();
+    try {
+      // offsetX=30,offsetY=25 → data(20,5):吸附最近点 step=20(x),y 不用于 lineX
+      handler('plot:click')!({ offsetX: 30, offsetY: 25 });
+      const before = instance.options.mock.calls.length;
+      vi.advanceTimersByTime(200);
+      expect(changes).toHaveLength(1);
+      expect(changes[0]).toEqual([{ id: expect.any(String), kind: 'lineX', x: 20 }]);
+      // 受控流:父组件回传 annotations → chartSync update → 热更新渲染
+      // (直接验证组件把标注编译进 children 由下一用例覆盖)
+      expect(instance.options.mock.calls.length).toBeGreaterThanOrEqual(before);
+    } finally {
+      vi.useRealTimers();
+      unmount();
+    }
+  });
+
+  it('双击取消挂起的标注点选(双击序列先发 click,140ms 窗口内取消)', async () => {
+    const changes: any[] = [];
+    const { target, instance, handler, unmount } = await mountLine({
+      data: chartData,
+      onAnnotationsChange: (a: any) => changes.push(a),
+    });
+    btn(target, '│')!.click();
+    await flush();
+
+    vi.useFakeTimers();
+    try {
+      handler('plot:click')!({ offsetX: 30, offsetY: 25 });
+      // dblclick → clearXWindow 内 cancelAnnotate(挂起定时器被清)
+      const chartDiv = target.querySelector('.relative > div') as HTMLElement;
+      chartDiv.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      vi.advanceTimersByTime(400);
+      expect(changes).toHaveLength(0);
+      expect(instance.options.mock.calls.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      vi.useRealTimers();
+      unmount();
+    }
+  });
+
+  it('point 标注点击空白(超 48px 阈值)不落点', async () => {
+    const changes: any[] = [];
+    const { target, handler, unmount } = await mountLine({
+      data: chartData,
+      onAnnotationsChange: (a: any) => changes.push(a),
+    });
+    btn(target, '●')!.click();
+    await flush();
+
+    vi.useFakeTimers();
+    try {
+      // plot (10,120):y=100 远离所有数据点(同点选排除的空白用例)
+      handler('plot:click')!({ offsetX: 20, offsetY: 140 });
+      vi.advanceTimersByTime(200);
+      expect(changes).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+      unmount();
+    }
+  });
+
+  it('annotations prop 编译进 children:lineX/lineY/point 形态与 xIsTime Date 转换', async () => {
+    const annotations = [
+      { id: 'an_1', kind: 'lineX', x: 20 },
+      { id: 'an_2', kind: 'lineY', y: 0.5 },
+      { id: 'an_3', kind: 'point', x: 30, y: 0.4 },
+    ];
+    const { instance, unmount } = await mountLine({ data: chartData, annotations });
+    const opts = instance.options.mock.calls.at(-1)?.[0];
+    // 有标注 → view + children 形态;主线仍是 children[0]
+    expect(opts.type).toBe('view');
+    const children = opts.children as any[];
+    expect(children.at(-3)).toMatchObject({ type: 'lineX', data: [20] });
+    expect(children.at(-2)).toMatchObject({ type: 'lineY', data: [0.5] });
+    expect(children.at(-1).type).toBe('point');
+    expect(children.at(-1).data).toEqual([{ step: 30, value: 0.4 }]);
+    expect(children.at(-1).scale.size).toEqual({ type: 'identity' });
+    unmount();
+  });
+
+  it('chips 清单:标注模式激活时显示,× 删除回调收到过滤后列表', async () => {
+    const changes: any[] = [];
+    const annotations = [
+      { id: 'an_1', kind: 'lineX', x: 20 },
+      { id: 'an_2', kind: 'lineY', y: 0.5 },
+    ];
+    const { target, unmount } = await mountLine({
+      data: chartData,
+      annotations,
+      onAnnotationsChange: (a: any) => changes.push(a),
+    });
+    // 非标注模式不显示 chips
+    expect(btn(target, '×')).toBeUndefined();
+    btn(target, '│')!.click();
+    await flush();
+    // 激活后两条 chips 出现(│ 20 / ─ 0.5)
+    const chips = Array.from(target.querySelectorAll('button')).filter((b) => b.title === 'Remove this annotation');
+    expect(chips).toHaveLength(2);
+    chips[1].click();
+    await flush();
+    expect(changes.at(-1)).toEqual([{ id: 'an_1', kind: 'lineX', x: 20 }]);
     unmount();
   });
 });
