@@ -578,8 +578,10 @@ mod tests {
         assert!(cli.cmd.is_none());
         assert_eq!(cli.serve.port, 5000);
         // start 子命令:后台语义 + serve 参数透传
+        // ⚠️ parse_from 遇非法参数会直接 exit(2) 杀掉测试进程——参数必须合法
+        // (服务端 flag 是 --database-url,不是 trailer up 的 --db)
         let cli = crate::config::Cli::parse_from([
-            "trailer-server", "start", "--port", "5001", "--db", "x.db",
+            "trailer-server", "start", "--port", "5001", "--database-url", "x.db",
         ]);
         match cli.cmd {
             Some(crate::config::Cmds::Start { pid_file, serve }) => {
@@ -589,6 +591,11 @@ mod tests {
             }
             other => panic!("expected Start, got {other:?}"),
         }
+        // 非法参数用 try_parse_from 断言(不杀进程)
+        assert!(crate::config::Cli::try_parse_from([
+            "trailer-server", "start", "--db", "x.db"
+        ])
+        .is_err());
     }
 
     #[test]

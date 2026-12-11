@@ -138,6 +138,8 @@ pub struct AppConfig {
     pub log_dir: String,
     pub host: String,
     pub port: u16,
+    /// 透传给 `start` 子进程(--api-key);serve 本体不读,故 dead_code 豁免
+    #[allow(dead_code)]
     pub api_key: Option<String>,
 }
 
