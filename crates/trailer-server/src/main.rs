@@ -1,5 +1,6 @@
 mod auth;
 mod config;
+mod daemon;
 #[cfg(feature = "embed-frontend")]
 mod embedded;
 pub mod error;
@@ -11,7 +12,7 @@ use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use config::AppConfig;
+use clap::Parser as _;
 use routes::{AppState, LttbCache};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +30,26 @@ use trailer_core::taps::{SseTap, SummaryTap};
 
 #[tokio::main]
 async fn main() {
-    let cfg = AppConfig::load();
+    let cli = config::Cli::parse();
+    match cli.cmd {
+        Some(config::Cmds::Start { pid_file, serve }) => daemon::start(pid_file.as_deref(), &serve),
+        Some(config::Cmds::Status { pid_file, json, port }) => {
+            daemon::status(pid_file.as_deref(), json, port)
+        }
+        Some(config::Cmds::Stop { pid_file, timeout, port }) => {
+            daemon::stop(pid_file.as_deref(), timeout, port)
+        }
+        Some(config::Cmds::Logs { follow, lines, pid_file, port }) => {
+            daemon::logs(follow, lines, pid_file.as_deref(), port)
+        }
+        // 显式 serve 子命令与裸 flag(向后兼容)都落到前台服务
+        Some(config::Cmds::Serve(sa)) => run_serve(sa).await,
+        None => run_serve(cli.serve).await,
+    }
+}
+
+async fn run_serve(sa: config::ServeArgs) {
+    let cfg = sa.load_from();
     // 持有 WorkerGuard, 保证文件日志 worker 线程存活(否则日志滞留通道被丢弃)
     let _log_guard = config::init_tracing(&cfg.log_dir);
 
