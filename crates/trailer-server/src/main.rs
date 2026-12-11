@@ -90,8 +90,9 @@ async fn main() {
     let writer_summary_tap = summary_tap.clone();
 
     // Spawn writer background task with SSE + Summary taps
+    // (handle 必须留存:优雅退出时 await 它 drain channel 内最后一批,见 main 尾部)
     let writer_store = store.clone();
-    tokio::spawn(async move {
+    let writer_handle = tokio::spawn(async move {
         run_ingestion_writer_with_taps(
             rx,
             writer_store,
@@ -151,7 +152,7 @@ async fn main() {
                 .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),
         )
-        .with_state(state);
+        .with_state(state.clone());
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
     // 带 http:// 前缀,日志里可直接点击/复制成 URL(% 走 Display,不带引号)
@@ -163,6 +164,17 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .unwrap();
+
+    // ── 优雅收尾:drop 掉本作用域持有的 AppState(含 ingest 发送端 Arc)。
+    //    serve 完成后 Router 内克隆已随 future 丢弃,这里 drop 掉最后一个克隆
+    //    → channel 关闭 → writer 把排队批次全部落库后自然退出
+    //    (rx.recv() 空且关闭才返回 None)。不做这步,SIGTERM 退出会丢
+    //    channel 内未落库的尾部数据。10s 超时兜底强退。
+    drop(state);
+    match tokio::time::timeout(Duration::from_secs(10), writer_handle).await {
+        Ok(_) => tracing::info!("ingestion writer drained — final batches flushed"),
+        Err(_) => tracing::warn!("ingestion writer drain timed out after 10s"),
+    }
 }
 
 /// Wait for SIGINT (Ctrl+C) or SIGTERM
