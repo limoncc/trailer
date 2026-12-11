@@ -1,13 +1,13 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use serde::Deserialize;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-/// Trailer server configuration.
-/// Sources (priority: high → low): CLI args > env vars > config file
+/// serve 参数集:裸 flag 形式(向后兼容)与 start 子命令共用。
+/// 来源优先级(high → low): CLI args > env vars > config file(`--config-file`)
 #[derive(Debug, Clone, Parser, Deserialize)]
 #[command(name = "trailer-server", about = "Trailer experiment tracking server")]
-pub struct AppConfig {
+pub struct ServeArgs {
     /// Database URL (SQLite path or Postgres connection string)
     #[arg(long, env = "TRAILER_DATABASE_URL", default_value = "trailer.db")]
     pub database_url: String,
@@ -49,10 +49,10 @@ pub struct AppConfig {
     pub config_file: Option<String>,
 }
 
-impl AppConfig {
-    /// Load config from CLI + env + optional config file
-    pub fn load() -> Self {
-        let mut cli = Self::parse();
+impl ServeArgs {
+    /// CLI + env + optional config file → 最终运行配置(AppConfig)
+    pub fn load_from(self) -> AppConfig {
+        let mut cli = self;
 
         if let Some(ref path) = cli.config_file {
             if let Ok(config) = config::Config::builder()
@@ -64,7 +64,7 @@ impl AppConfig {
                 }
             }
         }
-        cli
+        cli.into_config()
     }
 
     /// CLI values take precedence over file values
@@ -110,6 +110,101 @@ impl AppConfig {
             config_file: cli.config_file.or(file.config_file),
         }
     }
+
+    /// 融合 config file 后构造运行配置
+    pub fn into_config(self) -> AppConfig {
+        AppConfig {
+            database_url: self.database_url,
+            storage: self.storage,
+            data_dir: self.data_dir,
+            artifacts_dir: self.artifacts_dir,
+            frontend_dir: self.frontend_dir,
+            log_dir: self.log_dir,
+            host: self.host,
+            port: self.port,
+            api_key: self.api_key,
+        }
+    }
+}
+
+/// 最终运行配置(serve 用;不再承载 CLI 解析)
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub database_url: String,
+    pub storage: Option<String>,
+    pub data_dir: String,
+    pub artifacts_dir: String,
+    pub frontend_dir: String,
+    pub log_dir: String,
+    pub host: String,
+    pub port: u16,
+    /// 透传给 `start` 子进程(--api-key);serve 本体不读,故 dead_code 豁免
+    #[allow(dead_code)]
+    pub api_key: Option<String>,
+}
+
+/// 子命令壳:无子命令 = 前台 serve(裸 flag 向后兼容,CI/脚本/文档零破坏)
+#[derive(Debug, Parser)]
+#[command(name = "trailer-server", about = "Trailer experiment tracking server")]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub cmd: Option<Cmds>,
+    #[command(flatten)]
+    pub serve: ServeArgs,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Cmds {
+    /// 前台启动服务(与裸 flag 形式等价的显式写法)
+    Serve(ServeArgs),
+    /// 后台启动:脱离终端进程组,写 pidfile,健康检查通过后立即返回
+    Start {
+        /// pid 文件路径(缺省 ~/.trailer-server/<port>.pid)
+        #[arg(long)]
+        pid_file: Option<String>,
+        #[command(flatten)]
+        serve: ServeArgs,
+    },
+    /// 查看实例状态(pidfile 活性 + /api/v1/version 健康)
+    Status {
+        /// pid 文件路径(缺省 ~/.trailer-server/<port>.pid)
+        #[arg(long)]
+        pid_file: Option<String>,
+        /// 机器可读输出
+        #[arg(long)]
+        json: bool,
+        /// 实例端口(定位缺省 pidfile)
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// 优雅停止:SIGTERM → 等待退出(默认 15s)→ 超时 SIGKILL
+    Stop {
+        /// pid 文件路径(缺省 ~/.trailer-server/<port>.pid)
+        #[arg(long)]
+        pid_file: Option<String>,
+        /// 优雅等待秒数
+        #[arg(long, default_value_t = 15)]
+        timeout: u64,
+        /// 实例端口(定位缺省 pidfile)
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// 查看服务端日志(滚动文件最新一份)
+    Logs {
+        /// 持续跟踪新增内容
+        #[arg(long, short = 'f')]
+        follow: bool,
+        /// 起始显示的末尾行数
+        #[arg(long, default_value_t = 100)]
+        lines: usize,
+        /// pid 文件路径(缺省 ~/.trailer-server/<port>.pid)
+        #[arg(long)]
+        pid_file: Option<String>,
+        /// 实例端口(定位缺省 pidfile 与缺省日志目录)
+        #[arg(long)]
+        port: Option<u16>,
+    },
 }
 
 /// Initialize structured logging:
