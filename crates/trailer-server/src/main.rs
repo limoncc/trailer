@@ -36,8 +36,8 @@ async fn main() {
         Some(config::Cmds::Status { pid_file, json, port }) => {
             daemon::status(pid_file.as_deref(), json, port)
         }
-        Some(config::Cmds::Stop { pid_file, timeout, port }) => {
-            daemon::stop(pid_file.as_deref(), timeout, port)
+        Some(config::Cmds::Stop { all, pid_file, timeout, port }) => {
+            daemon::stop(pid_file.as_deref(), timeout, port, all)
         }
         Some(config::Cmds::Logs { follow, lines, pid_file, port }) => {
             daemon::logs(follow, lines, pid_file.as_deref(), port)

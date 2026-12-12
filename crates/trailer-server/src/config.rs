@@ -180,6 +180,9 @@ pub enum Cmds {
     },
     /// 优雅停止:SIGTERM → 等待退出(默认 15s)→ 超时 SIGKILL
     Stop {
+        /// 停止全部受管实例(扫描 ~/.trailer-server/*.pid;优先于 --port/--pid-file)
+        #[arg(long)]
+        all: bool,
         /// pid 文件路径(缺省 ~/.trailer-server/<port>.pid)
         #[arg(long)]
         pid_file: Option<String>,
