@@ -383,29 +383,109 @@ fn emit(json: bool, state: &str, pid: Option<u32>, port: u16, note: &str) {
     }
 }
 
-/// `stop`:SIGTERM → 轮询等待 → 超时 SIGKILL;数据由 serve 侧 drain 保证不丢
-pub fn stop(pid_file: Option<&str>, timeout_secs: u64, port_default: Option<u16>) {
+/// 扫描缺省 pidfile 目录的全部受管实例(路径升序)
+fn managed_paths() -> Vec<PathBuf> {
+    let dir = home_dir().join(".trailer-server");
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map(|it| {
+            it.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().map(|x| x == "pid").unwrap_or(false))
+                .collect()
+        })
+        .unwrap_or_default();
+    paths.sort();
+    paths
+}
+
+/// 仍在运行的受管实例摘要("端口 (pid pid)"),排除 exclude;无则 None
+fn still_running_list(exclude: Option<&PathBuf>) -> Option<String> {
+    let items: Vec<String> = managed_paths()
+        .into_iter()
+        .filter(|p| exclude.map(|x| p != x).unwrap_or(true))
+        .filter_map(|p| {
+            let info = read_pidfile(&p)?;
+            (process_alive(info.pid) && cmdline_matches(info.pid))
+                .then(|| format!("{} (pid {})", info.port, info.pid))
+        })
+        .collect();
+    (!items.is_empty()).then(|| items.join(", "))
+}
+
+/// `stop` 单实例/全量分发(--all)。
+/// 无 pidfile 时不静默退出——列出仍在运行的实例并提示 --all(回答"哪些还活着")。
+/// 停止后同样反馈其余仍在运行的实例。
+pub fn stop(pid_file: Option<&str>, timeout_secs: u64, port_default: Option<u16>, all: bool) {
+    if all {
+        stop_all(timeout_secs);
+        return;
+    }
     let port = port_default.unwrap_or(5120);
     let path = pidfile_path(port, pid_file);
-    let info = match read_pidfile(&path) {
-        Some(i) => i,
-        None => {
-            println!("no managed instance (pidfile {} not found)", path.display());
-            std::process::exit(1);
+    if !path.exists() {
+        println!(
+            "no managed instance on port {port} (pidfile {} not found)",
+            path.display()
+        );
+        if let Some(running) = still_running_list(None) {
+            println!("still running: {running}");
+            println!("tip: `stop --all` stops every instance; `--port N` targets one");
         }
+        std::process::exit(1);
+    }
+    stop_one(&path, timeout_secs);
+    // 反馈"哪些还在运行":其余受管实例仍活着的逐个点名
+    if let Some(running) = still_running_list(Some(&path)) {
+        println!("still running: {running}");
+    }
+}
+
+/// `stop --all`:逐个优雅停止 + 汇总(停了几家/跳过几家/还剩哪些在跑)
+pub fn stop_all(timeout_secs: u64) {
+    let paths = managed_paths();
+    if paths.is_empty() {
+        println!(
+            "no managed instances (no pidfiles under {})",
+            home_dir().join(".trailer-server").display()
+        );
+        return;
+    }
+    println!("stopping {} managed instance(s)...", paths.len());
+    let mut stopped = 0usize;
+    let mut skipped = 0usize;
+    for p in &paths {
+        let existed = p.exists();
+        stop_one(p, timeout_secs);
+        // stop_one 成功会删除 pidfile;失败/跳过路径保留
+        match (existed, p.exists()) {
+            (true, false) => stopped += 1,
+            _ => skipped += 1,
+        }
+    }
+    println!("summary: {stopped} stopped, {skipped} skipped");
+    if let Some(r) = still_running_list(None) {
+        println!("still running: {r}");
+    }
+}
+
+/// 对单个 pidfile 执行优雅停止
+fn stop_one(path: &PathBuf, timeout_secs: u64) {
+    let info = match read_pidfile(path) {
+        Some(i) => i,
+        None => return,
     };
     if !process_alive(info.pid) {
-        remove_pidfile(&path);
-        println!("⚪ stopped (process already dead — stale pidfile cleaned)");
+        remove_pidfile(path);
+        println!("⚪ {} stopped (process already dead — stale pidfile cleaned)", info.port);
         return;
     }
     if !cmdline_matches(info.pid) {
-        remove_pidfile(&path);
+        remove_pidfile(path);
         println!(
-            "⚠️ stale pidfile: pid {} 不再是 trailer-server,已清理(未杀进程)",
-            info.pid
+            "⚠️ stale pidfile (port {}): pid {} 不再是 trailer-server,已清理(未杀进程)",
+            info.port, info.pid
         );
-        std::process::exit(1);
+        return;
     }
 
     #[cfg(unix)]
@@ -420,14 +500,14 @@ pub fn stop(pid_file: Option<&str>, timeout_secs: u64, port_default: Option<u16>
     };
     if sigterm() != 0 {
         println!("failed to signal pid {}", info.pid);
-        std::process::exit(1);
+        return;
     }
 
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
     while std::time::Instant::now() < deadline {
         if !process_alive(info.pid) {
-            remove_pidfile(&path);
-            println!("🟢 stopped (pid {}, graceful)", info.pid);
+            remove_pidfile(path);
+            println!("🟢 {} stopped (pid {}, graceful)", info.port, info.pid);
             return;
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -444,9 +524,10 @@ pub fn stop(pid_file: Option<&str>, timeout_secs: u64, port_default: Option<u16>
             .output();
     }
     std::thread::sleep(Duration::from_millis(500));
-    remove_pidfile(&path);
+    remove_pidfile(path);
     println!("🟡 killed after {timeout_secs}s grace (pid {})", info.pid);
 }
+
 
 /// `logs`:log_dir 下最新一份 `trailer-server.log*`;`-f` 偏移量跟踪轮转
 pub fn logs(follow: bool, lines: usize, pid_file: Option<&str>, port_default: Option<u16>) {

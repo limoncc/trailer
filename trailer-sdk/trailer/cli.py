@@ -36,6 +36,7 @@ Commands:
   --pid-file PATH     Pidfile path (default ~/.trailer-server/<port>.pid)
 
 `trailer stop` options:
+  --all               Stop every managed instance (scan pidfile dir)
   --timeout SECONDS   Grace period before SIGKILL (default 15)
   --pid-file PATH     Pidfile path (default ~/.trailer-server/<port>.pid)
 
@@ -281,6 +282,8 @@ def cmd_process(sub, args):
     if sub == "status":
         parser.add_argument("--json", action="store_true")
     if sub == "stop":
+        parser.add_argument("--all", action="store_true",
+                            help="Stop every managed instance (scan pidfile dir)")
         parser.add_argument("--timeout", type=int, default=15)
     if sub == "logs":
         parser.add_argument("-f", "--follow", action="store_true")
@@ -298,6 +301,8 @@ def cmd_process(sub, args):
     if sub == "status" and getattr(parsed, "json", False):
         cmd.append("--json")
     if sub == "stop":
+        if parsed.all:
+            cmd.append("--all")
         cmd += ["--timeout", str(parsed.timeout)]
     if sub == "logs":
         if parsed.follow:
