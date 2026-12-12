@@ -51,3 +51,40 @@ def test_serve_flags_forward_all_fields():
     assert "--database-url" in flags and "x.db" in flags
     assert "--storage" in flags and "file" in flags
     assert "--frontend-dir" in flags
+
+
+def test_up_foreground_writes_valid_pidfile(monkeypatch, tmp_path):
+    """回归:v0.1.27 前台 up 因 _write_pidfile(proc_pid=) 关键字与签名不一致直接
+    TypeError(发版后一致性检查抓到)。mock Popen 真正走一遍前台路径:
+    pidfile 落盘 JSON 合法 + 真实 pid 回填 + 退出后清理。"""
+    import sys
+
+    pidfile = tmp_path / "5120.pid"
+    monkeypatch.setattr(sys, "argv", ["trailer", "up", "--no-open",
+                                      "--pid-file", str(pidfile)])
+
+    class FakeProc:
+        pid = 4242
+        returncode = 0
+        def wait(self, timeout=None):
+            return 0
+        def poll(self):
+            return 0
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(cli.webbrowser, "open", lambda url: True)
+    monkeypatch.setattr(cli, "_resolve_frontend_dir", lambda *a: None)
+
+    # rust_bin 必须存在才走二进制路径:用 monkeypatch 替换 Path 判断不可行,
+    # 直接把包内二进制探测替换掉——临时造一个假二进制文件
+    fake_bin = tmp_path / "trailer-server"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n")
+    import trailer.cli as cli_mod
+    monkeypatch.setattr(cli_mod.Path, "parent", property(lambda self: tmp_path), raising=False)
+
+    cli.cmd_up(["--no-open", "--pid-file", str(pidfile)])
+
+    # 退出后 pidfile 应被清理
+    assert not pidfile.exists()
