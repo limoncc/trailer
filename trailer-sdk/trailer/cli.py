@@ -182,7 +182,7 @@ def cmd_up(args):
             print("⚠️ 未找到前端静态资源(trailer-ui/build)，UI 将空白。"
                   "请在 trailer 仓库根目录运行，或设置 TRAILER_FRONTEND_DIR 指定目录。")
         # 前台也写 pidfile:status/stop 对前台实例同样可用
-        _write_pidfile(pidfile, proc_pid=None, port=parsed.port, host=parsed.host,
+        _write_pidfile(pidfile, None, port=parsed.port, host=parsed.host,
                        db=parsed.db, storage=parsed.storage, log_dir="logs")
         if not parsed.no_open:
             webbrowser.open(f"http://{parsed.host}:{parsed.port}")
