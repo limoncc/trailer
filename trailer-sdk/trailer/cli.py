@@ -174,13 +174,9 @@ def cmd_up(args):
                 webbrowser.open(f"http://{parsed.host}:{parsed.port}")
             return
 
-        frontend_dir = _resolve_frontend_dir(parsed.frontend_dir)
+        # frontend-dir 已由 _serve_flags 解析并追加(找不到时内部打印警告)——
+        # 此处不得重复追加,serve 裸模式会报 cannot be used multiple times
         cmd = [str(rust_bin), *serve_flags]
-        if frontend_dir:
-            cmd += ["--frontend-dir", frontend_dir]
-        else:
-            print("⚠️ 未找到前端静态资源(trailer-ui/build)，UI 将空白。"
-                  "请在 trailer 仓库根目录运行，或设置 TRAILER_FRONTEND_DIR 指定目录。")
         # 前台也写 pidfile:status/stop 对前台实例同样可用
         _write_pidfile(pidfile, None, port=parsed.port, host=parsed.host,
                        db=parsed.db, storage=parsed.storage, log_dir="logs")
@@ -190,21 +186,28 @@ def cmd_up(args):
         # Python 与子进程同在前台进程组,按 Ctrl+C 会收到同一 SIGINT;捕获
         # KeyboardInterrupt 避免打印 traceback,并等待子进程完成优雅关闭。
         # 子进程 pid 在 Popen 后回填 pidfile(与 Rust start 子命令同一 schema)。
-        proc = subprocess.Popen(cmd + ["--pid-file", str(pidfile)])
+        # ⚠️ 绝不给 serve 裸模式传 --pid-file:该 flag 只在 start/status/stop/logs
+        # 子命令上,serve 模式 clap 直接报错退出(v0.1.27/28 前台回归的根因);
+        # pidfile 归 Python 管(上面 _write_pidfile + _patch_pidfile_pid)。
+        proc = subprocess.Popen(cmd)
         _patch_pidfile_pid(pidfile, proc.pid)
+        rc = 0
         try:
-            proc.wait()
+            rc = proc.wait()
         except KeyboardInterrupt:
             try:
-                proc.wait()
+                rc = proc.wait()
             except KeyboardInterrupt:
                 # 第二次 Ctrl+C:强制退出
                 proc.kill()
-                proc.wait()
+                rc = proc.wait()
         try:
             pidfile.unlink()
         except OSError:
             pass
+        # 透传子进程退出码:启动失败(如二进制版本不匹配)不能静默 exit 0
+        if rc:
+            sys.exit(rc)
         return
 
     # Fallback (rare): Python HTTP server(无进程管理能力)
